@@ -66,6 +66,10 @@ class InputSystem : public system::IInputSystem {
   std::bitset<kMaxGuestUsers> GetConnectedUsers() const { return connected_users_; }
   /// Guest user whose device most recently produced a button press.
   uint32_t GetLastUsedUser() const { return last_used_user_; }
+  /// True if the device that most recently produced non-neutral input for the
+  /// given guest user is a synthetic (keyboard/mouse) device; false if the
+  /// active device is a physical pad, or if no device has produced input yet.
+  bool ActiveDeviceIsSynthetic(uint32_t user_index) const;
 
  private:
   using JoystickValue = std::pair<uint16_t, uint16_t>;
