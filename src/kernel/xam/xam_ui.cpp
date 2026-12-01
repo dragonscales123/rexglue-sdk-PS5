@@ -9,7 +9,11 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
+#include <vector>
+#include <chrono>
 #include <rex/logging.h>
+#include <rex/platform.h>
 #include <rex/runtime.h>
 #include <rex/string.h>
 #include <rex/system/flags.h>
@@ -453,6 +457,143 @@ class KeyboardInputDialog : public XamDialog {
   bool cancelled_ = true;
 };
 
+#if REX_PLATFORM_PS5
+// The console's own on-screen keyboard (libSceImeDialog), for
+// XamShowKeyboardUI: the ImGui dialog needs a keyboard the console doesn't
+// have. The library is loaded by name at the first use rather than linked, so a
+// console where it can't be loaded falls back to the ImGui dialog instead of
+// failing to start.
+namespace ps5_ime {
+
+extern "C" int sceKernelLoadStartModule(const char* path, size_t args, const void* argp,
+                                        uint32_t flags, const void* options, int* result);
+extern "C" int sceKernelDlsym(int handle, const char* symbol, void** address);
+extern "C" int sceUserServiceGetInitialUser(int32_t* user_id);
+
+// SceImeDialogParam (the PS4 layout, which the PS5 library keeps). Passed
+// inside a larger zeroed block in case this firmware's is longer.
+struct Param {
+  int32_t user_id;
+  uint32_t type;  // 0: default.
+  uint64_t supported_languages;  // 0: all.
+  uint32_t enter_label;  // 0: default.
+  uint32_t input_method;  // 0: default.
+  void* filter;
+  uint32_t option;
+  uint32_t max_text_length;
+  char16_t* input_text_buffer;
+  float pos_x;
+  float pos_y;
+  uint32_t horizontal_alignment;  // 1: centre.
+  uint32_t vertical_alignment;  // 1: centre.
+  const char16_t* placeholder;
+  const char16_t* title;
+  int8_t reserved[16];
+};
+static_assert(sizeof(Param) == 96, "SceImeDialogParam is 96 bytes");
+
+struct Result {
+  int32_t end_status;  // 0: OK, 1: cancelled, 2: aborted.
+  int8_t reserved[12];
+};
+
+enum Status { kStatusNone = 0, kStatusRunning = 1, kStatusFinished = 2 };
+
+struct Library {
+  int (*init)(const Param*, const void*) = nullptr;
+  int (*get_status)() = nullptr;
+  int (*get_result)(Result*) = nullptr;
+  int (*term)() = nullptr;
+  bool loaded = false;
+};
+
+const Library& GetLibrary() {
+  static Library library = [] {
+    Library lib;
+    int handle = -1;
+    for (const char* path :
+         {"libSceImeDialog.sprx", "/system/common/lib/libSceImeDialog.sprx"}) {
+      int start_result = 0;
+      handle = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, &start_result);
+      if (handle > 0) {
+        break;
+      }
+      REXKRNL_WARN("[ime] can't load {}: {:08X}", path, uint32_t(handle));
+    }
+    if (handle <= 0) {
+      return lib;
+    }
+    bool ok = sceKernelDlsym(handle, "sceImeDialogInit", reinterpret_cast<void**>(&lib.init)) == 0 &&
+              sceKernelDlsym(handle, "sceImeDialogGetStatus",
+                             reinterpret_cast<void**>(&lib.get_status)) == 0 &&
+              sceKernelDlsym(handle, "sceImeDialogGetResult",
+                             reinterpret_cast<void**>(&lib.get_result)) == 0 &&
+              sceKernelDlsym(handle, "sceImeDialogTerm", reinterpret_cast<void**>(&lib.term)) == 0;
+    lib.loaded = ok && lib.init && lib.get_status && lib.get_result && lib.term;
+    REXKRNL_INFO("[ime] libSceImeDialog {}", lib.loaded ? "ready" : "is missing functions");
+    return lib;
+  }();
+  return library;
+}
+
+// Shows the keyboard and waits for it to close. false when it couldn't be
+// shown (the caller falls back); otherwise `cancelled` and `text` say what the
+// player did.
+bool ShowKeyboard(const std::u16string& title, const std::u16string& placeholder,
+                  const std::u16string& default_text, uint32_t max_length, bool& cancelled,
+                  std::u16string& text) {
+  const Library& lib = GetLibrary();
+  if (!lib.loaded) {
+    return false;
+  }
+  max_length = std::clamp<uint32_t>(max_length, 1, 2048);
+  std::vector<char16_t> buffer(max_length + 1, u'\0');
+  std::copy_n(default_text.begin(), std::min<size_t>(default_text.size(), max_length),
+              buffer.begin());
+  std::u16string title_z = title;
+  std::u16string placeholder_z = placeholder;
+
+  alignas(16) uint8_t block[256] = {};
+  auto* param = reinterpret_cast<Param*>(block);
+  int32_t user_id = -1;
+  if (sceUserServiceGetInitialUser(&user_id) < 0) {
+    user_id = -1;
+  }
+  param->user_id = user_id;
+  param->max_text_length = max_length;
+  param->input_text_buffer = buffer.data();
+  param->pos_x = 1920.0f * 0.5f;
+  param->pos_y = 1080.0f * 0.5f;
+  param->horizontal_alignment = 1;
+  param->vertical_alignment = 1;
+  param->placeholder = placeholder_z.empty() ? nullptr : placeholder_z.c_str();
+  param->title = title_z.empty() ? nullptr : title_z.c_str();
+
+  int result = lib.init(param, nullptr);
+  if (result < 0) {
+    REXKRNL_WARN("[ime] sceImeDialogInit failed: {:08X}", uint32_t(result));
+    return false;
+  }
+  int status = kStatusRunning;
+  while ((status = lib.get_status()) == kStatusRunning) {
+    rex::thread::Sleep(std::chrono::milliseconds(33));
+  }
+  Result ime_result = {};
+  ime_result.end_status = 1;
+  if (status == kStatusFinished) {
+    lib.get_result(&ime_result);
+  }
+  lib.term();
+  cancelled = ime_result.end_status != 0;
+  text.assign(buffer.data());
+  REXKRNL_INFO("[ime] closed: status {}, end {}, {} characters", status, ime_result.end_status,
+               text.size());
+  return true;
+}
+
+}  // namespace ps5_ime
+#endif  // REX_PLATFORM_PS5
+
 // https://www.se7ensins.com/forums/threads/release-how-to-use-xshowkeyboardui-release.906568/
 u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_text,
                             mapped_wstring title, mapped_wstring description, mapped_wstring buffer,
@@ -497,6 +638,43 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
         return X_ERROR_SUCCESS;
       }
     };
+#if REX_PLATFORM_PS5
+    if (ps5_ime::GetLibrary().loaded) {
+      auto load = [](const mapped_wstring& str) -> std::u16string {
+        return str ? rex::memory::load_and_swap<std::u16string>(
+                         REX_KERNEL_MEMORY()->TranslateVirtual(str.guest_address()))
+                   : std::u16string();
+      };
+      std::u16string ime_title = load(title);
+      std::u16string ime_description = load(description);
+      std::u16string ime_default = load(default_text);
+      if (ime_title.empty()) {
+        ime_title = ime_description;
+      }
+      auto run = [ime_title, ime_description, ime_default, buffer, buffer_length](
+                     uint32_t& extended_error, uint32_t& length) -> X_RESULT {
+        bool cancelled = true;
+        std::u16string text;
+        // buffer_length counts the terminator.
+        uint32_t max_length = buffer_length > 1 ? buffer_length - 1 : 1;
+        if (!ps5_ime::ShowKeyboard(ime_title, ime_description, ime_default, max_length,
+                                   cancelled, text)) {
+          // Couldn't show it: keep what the game had.
+          text = ime_default;
+          cancelled = false;
+        }
+        length = 0;
+        if (cancelled) {
+          extended_error = X_ERROR_CANCELLED;
+          return X_ERROR_SUCCESS;
+        }
+        rex::string::copy_and_swap_truncating(buffer, text, buffer_length);
+        extended_error = X_ERROR_SUCCESS;
+        return X_ERROR_SUCCESS;
+      };
+      return xeXamDispatchHeadlessEx(run, overlapped.guest_address());
+    }
+#endif
     const Runtime* emulator = REX_KERNEL_STATE()->emulator();
     ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
 
