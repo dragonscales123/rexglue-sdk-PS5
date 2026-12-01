@@ -11,11 +11,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -24,8 +26,16 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/platform.h>
+#include <rex/filesystem.h>
+#include <rex/ui/vulkan/mem_alloc.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
+
+#if defined(REX_HAS_LSFG) && REX_HAS_LSFG
+#include "lsfg/lossless_dll.h"
+#include "lsfg/lsfg_backend.h"
+#include "lsfg/lsfg_dispatch.h"
+#endif
 
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
 #include <ffx_api/ffx_api.h>
@@ -62,6 +72,20 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_mailbox, true, "UI/Vulkan",
 
 REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
                     "Allow FIFO relaxed present mode");
+
+REXCVAR_DEFINE_STRING(frame_generation, "off", "UI/Presenter",
+                      "Frame generation: off, or lossless (Lossless Scaling's LSFG: one generated "
+                      "frame between each two of the game's; needs the player's own Lossless.dll "
+                      "next to the executable). Best with the game capped at half the display rate.")
+    .allowed({"off", "lossless"})
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(lossless_dll_path, "", "UI/Presenter",
+                      "Lossless.dll for frame generation (empty: next to the executable)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(lsfg_flow_scale, 1.0, "UI/Presenter",
+                      "Frame generation optical flow resolution (1 = full, 0.5 = half; lower is "
+                      "faster). Applies when frame generation next starts.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex {
 namespace ui {
@@ -212,6 +236,8 @@ VulkanPresenter::~VulkanPresenter() {
   // just one sleep will likely be needed.
   ui_submission_tracker_.Shutdown();
   guest_output_image_refresher_submission_tracker_.Shutdown();
+  // Paint submissions are complete (the swapchain destruction awaited them).
+  frame_gen_.reset();
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
   DestroyTemporalUpscalerContext();
 #endif
@@ -1103,6 +1129,9 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
   if (refresher_succeeded) {
     image_instance.ever_successfully_refreshed = true;
   }
+  // Published with the mailbox slot (RefreshGuestOutput's release), read by the
+  // painter after it acquires the slot.
+  guest_output_serials_[mailbox_index] = guest_output_serial_next_++;
   // Even if the refresher has returned false, it still might have submitted
   // some commands referencing the image. It's better to put an excessive
   // signal and wait slightly longer, for nothing important, while shutting down
@@ -1511,8 +1540,10 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
   image_create_info.arrayLayers = 1;
   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+  // TRANSFER_DST for frame generation's held and generated frames.
+  image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_STORAGE_BIT;
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
@@ -1549,6 +1580,290 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
   }
 
   return true;
+}
+
+// Frame generation: Lossless Scaling's LSFG (src/ui/vulkan/lsfg, GPL-3.0-or-later,
+// from lsfg-vk and the Eden emulator), with the shaders from the player's own
+// Lossless.dll. Each new guest frame is copied into the chain, which makes the
+// frame halfway between it and the previous one. That generated frame is painted
+// first, and the real one (held in `real`, as the guest's mailbox slot may be
+// rewritten meanwhile) on a repaint right after, so with FIFO presentation each
+// shows for one display refresh: a game capped at 30 fps fills 60.
+struct VulkanPresenter::FrameGenState {
+#if defined(REX_HAS_LSFG) && REX_HAS_LSFG
+  enum class Load { kNotTried, kOk, kFailed };
+
+  explicit FrameGenState(const VulkanDevice* vulkan_device) : device(vulkan_device) {}
+  ~FrameGenState() {
+    backend.reset();
+    generated.reset();
+    real.reset();
+    if (allocator != VK_NULL_HANDLE) {
+      vmaDestroyAllocator(allocator);
+    }
+  }
+
+  const VulkanDevice* device;
+  Load load = Load::kNotTried;
+  lsfg::ShaderModules modules;
+  VmaAllocator allocator = VK_NULL_HANDLE;
+  std::unique_ptr<lsfg::Backend> backend;
+  VkExtent2D backend_extent = {};
+  bool backend_failed = false;
+  // A2B10G10R10 copies painted like guest output images.
+  std::shared_ptr<GuestOutputImage> generated;
+  std::shared_ptr<GuestOutputImage> real;
+  bool have_real = false;
+  bool pending_real = false;
+  uint64_t last_serial = 0;
+  uint64_t last_use_submission = 0;
+  // Once-a-second log.
+  uint64_t window_start_ms = 0;
+  uint32_t window_frames = 0;
+  uint32_t window_generated = 0;
+  uint32_t window_real_repaints = 0;
+  uint32_t window_skipped_real = 0;
+#endif
+};
+
+void VulkanPresenter::FrameGenStateDeleter::operator()(FrameGenState* state) const {
+  delete state;
+}
+
+std::shared_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::FrameGenSelectImage(
+    VkCommandBuffer command_buffer, const std::shared_ptr<GuestOutputImage>& guest_image,
+    uint64_t guest_serial, uint64_t paint_submission_index) {
+#if !(defined(REX_HAS_LSFG) && REX_HAS_LSFG)
+  (void)command_buffer;
+  (void)guest_serial;
+  (void)paint_submission_index;
+  return guest_image;
+#else
+  const bool enabled = REXCVAR_GET(frame_generation) == "lossless";
+  FrameGenState* fg = frame_gen_.get();
+  if (!enabled) {
+    if (fg && (fg->backend || fg->generated || fg->real)) {
+      paint_context_.submission_tracker.AwaitSubmissionCompletion(fg->last_use_submission);
+      fg->backend.reset();
+      fg->generated.reset();
+      fg->real.reset();
+      fg->backend_failed = false;
+      fg->have_real = false;
+      fg->pending_real = false;
+      fg->last_serial = 0;
+      REXLOG_INFO("[lsfg] frame generation off");
+    }
+    frame_gen_wants_ui_thread_paint_.store(false, std::memory_order_relaxed);
+    return guest_image;
+  }
+  if (!fg) {
+    frame_gen_.reset(new FrameGenState(vulkan_device_));
+    fg = frame_gen_.get();
+  }
+
+  if (fg->load == FrameGenState::Load::kNotTried) {
+    std::string path = REXCVAR_GET(lossless_dll_path);
+    if (path.empty()) {
+      path = lsfg::FindLosslessDll(rex::filesystem::GetExecutableFolder().string());
+    }
+    uint64_t size = 0;
+    const lsfg::LosslessStatus status = lsfg::LoadShaderModules(path, fg->modules, &size);
+    if (status == lsfg::LosslessStatus::Ok) {
+      fg->load = FrameGenState::Load::kOk;
+      REXLOG_INFO("[lsfg] {} ({} bytes): {} shaders", path, size, fg->modules.size());
+    } else {
+      fg->load = FrameGenState::Load::kFailed;
+      fg->modules.clear();
+      REXLOG_WARN("[lsfg] {}: {} - frame generation stays off", path,
+                  lsfg::LosslessStatusText(status));
+    }
+  }
+  if (fg->load != FrameGenState::Load::kOk) {
+    frame_gen_wants_ui_thread_paint_.store(false, std::memory_order_relaxed);
+    return guest_image;
+  }
+
+  const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+  const VkExtent2D extent = guest_image->extent();
+  const bool extent_changed = fg->backend_extent.width != extent.width ||
+                              fg->backend_extent.height != extent.height;
+  if (!fg->backend || extent_changed) {
+    if (fg->backend_failed && !extent_changed) {
+      return guest_image;
+    }
+    paint_context_.submission_tracker.AwaitSubmissionCompletion(fg->last_use_submission);
+    fg->backend.reset();
+    fg->generated.reset();
+    fg->real.reset();
+    fg->have_real = false;
+    fg->pending_real = false;
+    fg->last_serial = 0;
+    fg->backend_extent = extent;
+    fg->backend_failed = true;
+    if (fg->allocator == VK_NULL_HANDLE) {
+      lsfg::SetDispatch(vulkan_device_);
+      fg->allocator = CreateVmaAllocator(vulkan_device_, false);
+      if (fg->allocator == VK_NULL_HANDLE) {
+        REXLOG_WARN("[lsfg] can't create a memory allocator - frame generation stays off");
+        return guest_image;
+      }
+    }
+    const float flow_scale =
+        std::clamp(float(REXCVAR_GET(lsfg_flow_scale)), 0.25f, 1.0f);
+    auto backend = std::make_unique<lsfg::Backend>();
+    std::string error;
+    if (!backend->Create(vulkan_device_->physical_device(), vulkan_device_->device(),
+                         fg->allocator, fg->modules, extent.width, extent.height,
+                         VK_FORMAT_R8G8B8A8_UNORM, flow_scale, error)) {
+      REXLOG_WARN("[lsfg] can't start frame generation at {}x{}: {}", extent.width,
+                  extent.height, error);
+      return guest_image;
+    }
+    std::unique_ptr<GuestOutputImage> generated =
+        GuestOutputImage::Create(vulkan_device_, extent.width, extent.height);
+    std::unique_ptr<GuestOutputImage> real =
+        GuestOutputImage::Create(vulkan_device_, extent.width, extent.height);
+    if (!generated || !real) {
+      REXLOG_WARN("[lsfg] can't create the {}x{} frame images", extent.width, extent.height);
+      return guest_image;
+    }
+    fg->backend = std::move(backend);
+    fg->generated = std::move(generated);
+    fg->real = std::move(real);
+    fg->backend_failed = false;
+    REXLOG_INFO("[lsfg] frame generation on at {}x{}, flow scale {:.2f}; {}", extent.width,
+                extent.height, flow_scale, fg->backend->Notes());
+  }
+
+  frame_gen_wants_ui_thread_paint_.store(true, std::memory_order_relaxed);
+  fg->last_use_submission = paint_submission_index;
+
+  // Once a second: what frame generation did.
+  {
+    const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+    if (!fg->window_start_ms) {
+      fg->window_start_ms = now_ms;
+    } else if (now_ms - fg->window_start_ms >= 5000) {
+      const double seconds = double(now_ms - fg->window_start_ms) / 1000.0;
+      REXLOG_INFO(
+          "[lsfg] game frames {:.1f}/s, generated {:.1f}/s, real repaints {:.1f}/s, real "
+          "frames not shown {:.1f}/s",
+          fg->window_frames / seconds, fg->window_generated / seconds,
+          fg->window_real_repaints / seconds, fg->window_skipped_real / seconds);
+      fg->window_start_ms = now_ms;
+      fg->window_frames = fg->window_generated = fg->window_real_repaints =
+          fg->window_skipped_real = 0;
+    }
+  }
+
+  if (guest_serial == fg->last_serial) {
+    // No new game frame: the repaint that shows the real frame after the
+    // generated one, or any other repaint (the UI).
+    if (fg->pending_real) {
+      fg->pending_real = false;
+      ++fg->window_real_repaints;
+    }
+    return fg->have_real ? fg->real : guest_image;
+  }
+  if (fg->pending_real) {
+    // The next game frame came before the held one was shown.
+    ++fg->window_skipped_real;
+    fg->pending_real = false;
+  }
+  fg->last_serial = guest_serial;
+  ++fg->window_frames;
+
+  auto barrier = [&](VkImage image, VkImageLayout old_layout, VkImageLayout new_layout,
+                     VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+                     VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+    VkImageMemoryBarrier b = {};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcAccessMask = src_access;
+    b.dstAccessMask = dst_access;
+    b.oldLayout = old_layout;
+    b.newLayout = new_layout;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.layerCount = 1;
+    dfn.vkCmdPipelineBarrier(command_buffer, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1,
+                             &b);
+  };
+  VkImageSubresourceLayers layers = {};
+  layers.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  layers.layerCount = 1;
+  VkImageBlit blit = {};
+  blit.srcSubresource = layers;
+  blit.dstSubresource = layers;
+  blit.srcOffsets[1] = {int32_t(extent.width), int32_t(extent.height), 1};
+  blit.dstOffsets[1] = blit.srcOffsets[1];
+  const VkPipelineStageFlags kReaders = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+
+  // The game's frame (sampled by painting, so in SHADER_READ_ONLY_OPTIMAL) into
+  // the chain's input (format-converting blit) and into the held real frame.
+  const VkImage input = fg->backend->FrameImage();
+  barrier(guest_image->image(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+          VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  barrier(input, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+  barrier(fg->real->image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+  dfn.vkCmdBlitImage(command_buffer, guest_image->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     input, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+  VkImageCopy copy = {};
+  copy.srcSubresource = layers;
+  copy.dstSubresource = layers;
+  copy.extent = {extent.width, extent.height, 1};
+  dfn.vkCmdCopyImage(command_buffer, guest_image->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     fg->real->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+  barrier(guest_image->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, kReaders,
+          VK_ACCESS_SHADER_READ_BIT);
+  barrier(fg->real->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_ACCESS_TRANSFER_WRITE_BIT, kReaders, VK_ACCESS_SHADER_READ_BIT);
+  barrier(input, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+  fg->have_real = true;
+
+  if (!fg->backend->Record(command_buffer)) {
+    // The first frames after a start have no neighbour yet.
+    return fg->real;
+  }
+
+  // The generated frame (R8G8B8A8, GENERAL) into the painted copy.
+  const VkImage output = fg->backend->OutputImage();
+  barrier(output, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  barrier(fg->generated->image(), VK_IMAGE_LAYOUT_UNDEFINED,
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+          VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_ACCESS_TRANSFER_WRITE_BIT);
+  dfn.vkCmdBlitImage(command_buffer, output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     fg->generated->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                     VK_FILTER_NEAREST);
+  barrier(output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          VK_ACCESS_SHADER_WRITE_BIT);
+  barrier(fg->generated->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_ACCESS_TRANSFER_WRITE_BIT, kReaders, VK_ACCESS_SHADER_READ_BIT);
+  ++fg->window_generated;
+  fg->pending_real = true;
+  // Show the real frame on the next refresh.
+  RequestGuestOutputRepaintFromPaint();
+  return fg->generated;
+#endif
 }
 
 Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_drawers) {
@@ -1679,6 +1994,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   GuestOutputProperties guest_output_properties;
   GuestOutputPaintConfig guest_output_paint_config;
   std::shared_ptr<GuestOutputImage> guest_output_image;
+  uint64_t guest_output_serial = 0;
   {
     uint32_t guest_output_mailbox_index;
     std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
@@ -1686,11 +2002,21 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     if (guest_output_mailbox_index != UINT32_MAX) {
       assert_true(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
       guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
+      guest_output_serial = guest_output_serials_[guest_output_mailbox_index];
     }
     // Incremented the reference count of the guest output image - safe to leave
     // the consumer critical section now as everything here either will be using
     // the new reference or is exclusively owned by main target painting (and
     // multiple threads can't paint the main target at the same time).
+  }
+
+  if (guest_output_image) {
+    // Frame generation may paint its generated frame, or the real one it holds,
+    // in place of the guest output image.
+    guest_output_image = FrameGenSelectImage(draw_command_buffer, guest_output_image,
+                                             guest_output_serial, current_paint_submission_index);
+  } else {
+    frame_gen_wants_ui_thread_paint_.store(false, std::memory_order_relaxed);
   }
 
   if (guest_output_image) {

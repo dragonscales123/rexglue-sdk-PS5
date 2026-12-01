@@ -97,12 +97,40 @@ if(REXGLUE_USE_VULKAN)
     list(APPEND REXUI_SOURCES ${REXUI_VULKAN_SOURCES})
 endif()
 
+# Lossless Scaling frame generation (frame_generation = lossless). The sources in
+# vulkan/lsfg are GPL-3.0-or-later (lsfg-vk and the Eden Emulator Project, by way
+# of ps5-mvfg); the shaders come from the player's own Lossless.dll at run time.
+set(REXUI_HAS_LSFG OFF)
+if(REXGLUE_USE_VULKAN AND PS5)
+    list(APPEND REXUI_SOURCES
+        vulkan/lsfg/lossless_dll.cpp
+        vulkan/lsfg/lsfg_alpha.cpp
+        vulkan/lsfg/lsfg_backend.cpp
+        vulkan/lsfg/lsfg_beta.cpp
+        vulkan/lsfg/lsfg_chain.cpp
+        vulkan/lsfg/lsfg_common.cpp
+        vulkan/lsfg/lsfg_delta.cpp
+        vulkan/lsfg/lsfg_dispatch.cpp
+        vulkan/lsfg/lsfg_gamma.cpp
+        vulkan/lsfg/lsfg_generate.cpp
+        vulkan/lsfg/lsfg_mipmaps.cpp
+        vulkan/lsfg/lsfg_shaders.cpp
+        vulkan/lsfg/lsfg_translate.cpp
+        vulkan/lsfg/lsfg_vk.cpp
+    )
+    set(REXUI_HAS_LSFG ON)
+endif()
+
 if(REXGLUE_USE_D3D12)
     list(APPEND REXUI_SOURCES ${REXUI_D3D12_SOURCES})
 endif()
 
 add_library(rexui OBJECT ${REXUI_SOURCES})
 add_library(rex::ui ALIAS rexui)
+
+if(REXUI_HAS_LSFG)
+    target_compile_definitions(rexui PRIVATE REX_HAS_LSFG=1 REX_LSFG=1)
+endif()
 
 rex_target_pch(rexui <rex/math.h>)
 

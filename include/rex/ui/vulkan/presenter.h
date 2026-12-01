@@ -481,6 +481,28 @@ class VulkanPresenter final : public Presenter {
   // well as by presenter initialization and shutdown.
   PaintContext paint_context_;
 
+  // Frame generation (Lossless Scaling's LSFG, vulkan_presenter.cpp). Opaque so
+  // the layout doesn't depend on whether this build has it.
+  struct FrameGenState;
+  // Defined in the .cpp, so the inline constructor needn't see FrameGenState.
+  struct FrameGenStateDeleter {
+    void operator()(FrameGenState* state) const;
+  };
+  std::unique_ptr<FrameGenState, FrameGenStateDeleter> frame_gen_;
+  // The guest output image's refresh number for each mailbox slot, to tell a
+  // new guest frame from a repaint of the same one.
+  std::array<uint64_t, kGuestOutputMailboxSize> guest_output_serials_ = {};
+  uint64_t guest_output_serial_next_ = 1;
+  std::atomic<bool> frame_gen_wants_ui_thread_paint_{false};
+  // Returns the image to paint this time: the guest frame, or with frame
+  // generation on, the generated in-between frame or the held real one.
+  std::shared_ptr<GuestOutputImage> FrameGenSelectImage(
+      VkCommandBuffer command_buffer, const std::shared_ptr<GuestOutputImage>& guest_image,
+      uint64_t guest_serial, uint64_t paint_submission_index);
+  bool PrefersUIThreadPaint() const override {
+    return frame_gen_wants_ui_thread_paint_.load(std::memory_order_relaxed);
+  }
+
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
   void* temporal_upscaler_context_ = nullptr;
   uint32_t temporal_upscaler_max_render_width_ = 0;

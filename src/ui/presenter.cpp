@@ -781,6 +781,17 @@ void Presenter::RemoveUIDrawerFromUIThread(UIDrawer* drawer) {
   }
 }
 
+void Presenter::RequestGuestOutputRepaintFromPaint() {
+  if (is_in_ui_thread_paint_) {
+    // PaintFromUIThread requests the paint once it's done.
+    request_guest_output_paint_after_current_ui_thread_paint_ = true;
+    return;
+  }
+  if (window_ && surface_) {
+    RequestPaintOrConnectionRecoveryViaWindow(true);
+  }
+}
+
 void Presenter::RequestUIPaintFromUIThread() {
   if (is_in_ui_thread_paint_) {
     // The paint request will be done once in the end of PaintFromUIThread
@@ -1325,7 +1336,7 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
     // lifecycle.
     return PaintMode::kNone;
   }
-  if (!REXCVAR_GET(host_present_from_non_ui_thread)) {
+  if (!REXCVAR_GET(host_present_from_non_ui_thread) || PrefersUIThreadPaint()) {
     return PaintMode::kUIThreadOnRequest;
   }
   if (surface_paint_connection_has_implicit_vsync_) {

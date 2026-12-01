@@ -728,6 +728,14 @@ class Presenter {
   // Call via PaintAndPresent.
   virtual PaintResult PaintAndPresentImpl(bool execute_ui_drawers) = 0;
 
+  // True to keep painting on the UI thread even when only the guest output is
+  // drawn (frame generation presents twice per guest frame, the second time
+  // from a repaint request).
+  virtual bool PrefersUIThreadPaint() const { return false; }
+  // From PaintAndPresentImpl: paint again as soon as possible, without a new
+  // guest frame (frame generation's second present).
+  void RequestGuestOutputRepaintFromPaint();
+
   // For calling from the painting implementations if requested.
   void ExecuteUIDrawersFromUIThread(UIDrawContext& ui_draw_context);
 

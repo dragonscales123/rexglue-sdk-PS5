@@ -74,7 +74,7 @@ constexpr std::array<Preset, 3> kPresets = {{
     {"Quality", {1, 5, 1, 1}},
 }};
 
-enum Row { kRowPreset, kRowScale, kRowAniso, kRowAa, kRowFps, kRowCount };
+enum Row { kRowPreset, kRowScale, kRowAniso, kRowAa, kRowFps, kRowFrameGen, kRowCount };
 
 // Kept across openings of the menu within a run.
 struct State {
@@ -83,6 +83,10 @@ struct State {
   Values values;
   int selected = kRowPreset;
   std::string status;
+  // Frame generation (Lossless Scaling, needs the player's Lossless.dll). It
+  // holds the game at 30 fps; the cap it replaced comes back when it's off.
+  bool frame_gen = false;
+  int fps_before_frame_gen = 1;
 } state;
 
 int FlagInt(const char* name, int fallback) {
@@ -129,6 +133,10 @@ void LoadFromFlags() {
   } else {
     v.fps = FlagInt("guest_vblank_multiplier", 1) >= 2 ? 1 : 0;
   }
+  state.frame_gen = rex::cvar::GetFlagByName("frame_generation") == "lossless";
+  if (state.frame_gen) {
+    v.fps = 0;
+  }
   state.running_scale = v.scale;
   state.loaded = true;
 }
@@ -139,6 +147,27 @@ void ApplyLive(const Values& v) {
   rex::cvar::SetFlagByName("swap_post_effect", kAaValues[v.aa]);
   rex::cvar::SetFlagByName("vsync", v.fps == 2 ? "false" : "true");
   rex::cvar::SetFlagByName("guest_vblank_multiplier", v.fps == 0 ? "1" : "2");
+  rex::cvar::SetFlagByName("frame_generation", state.frame_gen ? "lossless" : "off");
+}
+
+bool LosslessDllPresent() {
+  std::string configured = rex::cvar::GetFlagByName("lossless_dll_path");
+  std::vector<std::string> paths;
+  if (!configured.empty()) {
+    paths.push_back(configured);
+  } else {
+    const auto folder = rex::filesystem::GetExecutableFolder();
+    paths.push_back((folder / "Lossless.dll").string());
+    paths.push_back((folder / "lossless.dll").string());
+    paths.push_back((folder / "LOSSLESS.DLL").string());
+  }
+  for (const std::string& path : paths) {
+    if (FILE* file = std::fopen(path.c_str(), "rb")) {
+      std::fclose(file);
+      return true;
+    }
+  }
+  return false;
 }
 
 bool Save(const Values& v) {
@@ -158,9 +187,11 @@ bool Save(const Values& v) {
                "REX_ANISOTROPIC_OVERRIDE=%d\n"
                "REX_SWAP_POST_EFFECT=%s\n"
                "REX_VSYNC=%s\n"
-               "REX_GUEST_VBLANK_MULTIPLIER=%d\n",
+               "REX_GUEST_VBLANK_MULTIPLIER=%d\n"
+               "REX_FRAME_GENERATION=%s\n",
                scale, scale, kAnisoOptions[v.aniso].value, kAaValues[v.aa],
-               v.fps == 2 ? "false" : "true", v.fps == 0 ? 1 : 2);
+               v.fps == 2 ? "false" : "true", v.fps == 0 ? 1 : 2,
+               state.frame_gen ? "lossless" : "off");
   const bool write_ok = std::fflush(file) == 0;
   const bool close_ok = std::fclose(file) == 0;
   if (!write_ok || !close_ok || std::rename(temp_path.c_str(), path.c_str()) != 0) {
@@ -168,14 +199,20 @@ bool Save(const Values& v) {
     std::remove(temp_path.c_str());
     return false;
   }
-  REXLOG_INFO("[menu] saved: scale {}x, aniso {}, aa {}, fps {}", scale,
-              kAnisoOptions[v.aniso].value, kAaValues[v.aa], kFpsLabels[v.fps]);
+  REXLOG_INFO("[menu] saved: scale {}x, aniso {}, aa {}, fps {}, frame generation {}", scale,
+              kAnisoOptions[v.aniso].value, kAaValues[v.aa], kFpsLabels[v.fps],
+              state.frame_gen ? "lossless" : "off");
   return true;
 }
 
 int PresetIndex(const Values& v) {
   for (size_t i = 0; i < kPresets.size(); ++i) {
-    if (kPresets[i].values == v) {
+    Values compared = v;
+    if (state.frame_gen) {
+      // Frame generation sets the cap; the preset is about the rest.
+      compared.fps = kPresets[i].values.fps;
+    }
+    if (kPresets[i].values == compared) {
       return int(i);
     }
   }
@@ -197,6 +234,10 @@ void Change(int row, int direction) {
         preset = Step(preset, int(kPresets.size()), direction);
       }
       v = kPresets[preset].values;
+      if (state.frame_gen) {
+        state.fps_before_frame_gen = v.fps;
+        v.fps = 0;
+      }
       break;
     }
     case kRowScale:
@@ -209,8 +250,29 @@ void Change(int row, int direction) {
       v.aa = Step(v.aa, int(kAaValues.size()), direction);
       break;
     case kRowFps:
+      if (state.frame_gen) {
+        state.status = "Frame generation keeps the game at 30 fps.";
+        return;
+      }
       v.fps = Step(v.fps, int(kFpsLabels.size()), direction);
       break;
+    case kRowFrameGen:
+      if (!state.frame_gen) {
+        if (!LosslessDllPresent()) {
+          state.status = "Copy your own Lossless.dll (Lossless Scaling) next to eboot.bin first.";
+          return;
+        }
+        state.frame_gen = true;
+        state.fps_before_frame_gen = v.fps;
+        v.fps = 0;
+      } else {
+        state.frame_gen = false;
+        v.fps = state.fps_before_frame_gen;
+      }
+      state.values = v;
+      ApplyLive(v);
+      state.status = Save(v) ? "Saved" : "Couldn't save the settings file";
+      return;
     default:
       return;
   }
@@ -283,14 +345,15 @@ void GraphicsMenuDialog::OnDraw(ImGuiIO& io) {
     ImGui::SetWindowFontScale(tv_scale);
     const Values& v = state.values;
     const int preset = PresetIndex(v);
-    const char* labels[kRowCount] = {"Quick preset", "Internal resolution", "Texture filtering",
-                                     "Anti-aliasing", "Frame rate cap"};
+    const char* labels[kRowCount] = {"Quick preset",  "Internal resolution", "Texture filtering",
+                                     "Anti-aliasing", "Frame rate cap",      "Frame generation"};
     const char* values[kRowCount] = {
         preset >= 0 ? kPresets[preset].label : "Custom",
         kScaleOptions[v.scale].label,
         kAnisoOptions[v.aniso].label,
         kAaLabels[v.aa],
         kFpsLabels[v.fps],
+        state.frame_gen ? "Lossless (30 -> 60)" : "Off",
     };
     const ImVec4 selected_color(1.0f, 0.82f, 0.3f, 1.0f);
     const ImVec4 dim_color(0.7f, 0.7f, 0.7f, 1.0f);
@@ -320,6 +383,9 @@ void GraphicsMenuDialog::OnDraw(ImGuiIO& io) {
     }
     if (v.fps == 2) {
       ImGui::TextColored(dim_color, "Uncapped: the game may run unevenly.");
+    }
+    if (state.frame_gen) {
+      ImGui::TextColored(dim_color, "Frame generation: smoother, with a little more input lag.");
     }
     if (!state.status.empty()) {
       ImGui::TextColored(dim_color, "%s", state.status.c_str());
