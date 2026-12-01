@@ -98,6 +98,16 @@ class XamDialog : public rex::ui::ImGuiDialog {
  protected:
   XamDialog(rex::ui::ImGuiDrawer* imgui_drawer) : rex::ui::ImGuiDialog(imgui_drawer) {}
 
+  // A TV is read from across the room: scale the dialog with the output
+  // height (1x at 720p, 3x at 4K), centred on screen. Call before
+  // BeginPopupModal; then ApplyTvScale inside it.
+  static float TvScale(const ImGuiIO& io) { return std::max(1.0f, io.DisplaySize.y / 720.0f); }
+  static void PlaceForTv(const ImGuiIO& io) {
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  }
+  static void ApplyTvScale(const ImGuiIO& io) { ImGui::SetWindowFontScale(TvScale(io)); }
+
   void OnClose() override {
     if (close_callback_) {
       close_callback_();
@@ -273,7 +283,17 @@ class MessageBoxDialog : public XamDialog {
       has_opened_ = true;
       first_draw = true;
     }
-    if (ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    PlaceForTv(io);
+    const float tv_scale = TvScale(io);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(12.0f * tv_scale, 10.0f * tv_scale));
+    const bool popup_open =
+        ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::PopStyleVar();
+    if (popup_open) {
+      ApplyTvScale(io);
+      ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * tv_scale, 4.0f * tv_scale));
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * tv_scale, 6.0f * tv_scale));
       if (description_.size()) {
         ImGui::Text("%s", description_.c_str());
       }
@@ -290,6 +310,7 @@ class MessageBoxDialog : public XamDialog {
       }
       ImGui::Spacing();
       ImGui::Spacing();
+      ImGui::PopStyleVar(2);
       ImGui::EndPopup();
     } else {
       Close();
@@ -413,7 +434,17 @@ class KeyboardInputDialog : public XamDialog {
       has_opened_ = true;
       first_draw = true;
     }
-    if (ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    PlaceForTv(io);
+    const float tv_scale = TvScale(io);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(12.0f * tv_scale, 10.0f * tv_scale));
+    const bool popup_open =
+        ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::PopStyleVar();
+    if (popup_open) {
+      ApplyTvScale(io);
+      ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * tv_scale, 4.0f * tv_scale));
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * tv_scale, 6.0f * tv_scale));
       if (description_.size()) {
         ImGui::TextWrapped("%s", description_.c_str());
       }
@@ -441,6 +472,7 @@ class KeyboardInputDialog : public XamDialog {
         Close();
       }
       ImGui::Spacing();
+      ImGui::PopStyleVar(2);
       ImGui::EndPopup();
     } else {
       Close();
@@ -461,17 +493,21 @@ class KeyboardInputDialog : public XamDialog {
 #if REX_PLATFORM_PS5
 // The console's own on-screen keyboard (libSceImeDialog), for
 // XamShowKeyboardUI: the ImGui dialog needs a keyboard the console doesn't
-// have. The library is loaded by name at the first use rather than linked, so a
-// console where it can't be loaded falls back to the ImGui dialog instead of
-// failing to start.
+// have. Linked like libScePad (sceKernelDlsym found none of its functions by
+// name); if sceImeDialogInit fails, the ImGui dialog is used.
 namespace ps5_ime {
 
 extern "C" int sceKernelLoadStartModule(const char* path, size_t args, const void* argp,
                                         uint32_t flags, const void* options, int* result);
-extern "C" int sceKernelDlsym(int handle, const char* symbol, void** address);
 extern "C" int sceUserServiceGetInitialUser(int32_t* user_id);
 extern "C" const char* sceKernelGetFsSandboxRandomWord();
-extern "C" int sceSysmoduleLoadModule(uint32_t id);
+
+struct Param;
+struct Result;
+extern "C" int sceImeDialogInit(const Param* param, const void* extended);
+extern "C" int sceImeDialogGetStatus();
+extern "C" int sceImeDialogGetResult(Result* result);
+extern "C" int sceImeDialogTerm();
 
 // SceImeDialogParam (the PS4 layout, which the PS5 library keeps). Passed
 // inside a larger zeroed block in case this firmware's is longer.
@@ -513,44 +549,20 @@ struct Library {
 const Library& GetLibrary() {
   static Library library = [] {
     Library lib;
-    // An app's sandbox sees the system libraries under /<its random
-    // word>/common/lib, not /system/common/lib.
-    std::vector<std::string> paths;
+    // Loaded by the title's imports like libScePad; the sandbox path load
+    // below only makes sure, and logs, so a failure is visible.
+    std::string path;
     if (const char* word = sceKernelGetFsSandboxRandomWord(); word && *word) {
-      paths.push_back(std::string("/") + word + "/common/lib/libSceImeDialog.sprx");
+      path = std::string("/") + word + "/common/lib/libSceImeDialog.sprx";
+      int start_result = 0;
+      int handle = sceKernelLoadStartModule(path.c_str(), 0, nullptr, 0, nullptr, &start_result);
+      REXKRNL_INFO("[ime] {}: handle {:08X}", path, uint32_t(handle));
     }
-    paths.push_back("/system/common/lib/libSceImeDialog.sprx");
-    int handle = -1;
-    auto try_paths = [&]() {
-      for (const std::string& path : paths) {
-        int start_result = 0;
-        handle = sceKernelLoadStartModule(path.c_str(), 0, nullptr, 0, nullptr, &start_result);
-        if (handle > 0) {
-          REXKRNL_INFO("[ime] loaded {}", path);
-          return true;
-        }
-        REXKRNL_WARN("[ime] can't load {}: {:08X}", path, uint32_t(handle));
-      }
-      return false;
-    };
-    if (!try_paths()) {
-      // SCE_SYSMODULE_IME_DIALOG (the PS4 number), then the paths again for a
-      // handle to look the functions up in.
-      int sysmodule_result = sceSysmoduleLoadModule(0x0096);
-      REXKRNL_INFO("[ime] sceSysmoduleLoadModule(IME_DIALOG): {:08X}", uint32_t(sysmodule_result));
-      try_paths();
-    }
-    if (handle <= 0) {
-      return lib;
-    }
-    bool ok = sceKernelDlsym(handle, "sceImeDialogInit", reinterpret_cast<void**>(&lib.init)) == 0 &&
-              sceKernelDlsym(handle, "sceImeDialogGetStatus",
-                             reinterpret_cast<void**>(&lib.get_status)) == 0 &&
-              sceKernelDlsym(handle, "sceImeDialogGetResult",
-                             reinterpret_cast<void**>(&lib.get_result)) == 0 &&
-              sceKernelDlsym(handle, "sceImeDialogTerm", reinterpret_cast<void**>(&lib.term)) == 0;
-    lib.loaded = ok && lib.init && lib.get_status && lib.get_result && lib.term;
-    REXKRNL_INFO("[ime] libSceImeDialog {}", lib.loaded ? "ready" : "is missing functions");
+    lib.init = &sceImeDialogInit;
+    lib.get_status = &sceImeDialogGetStatus;
+    lib.get_result = &sceImeDialogGetResult;
+    lib.term = &sceImeDialogTerm;
+    lib.loaded = true;
     return lib;
   }();
   return library;
