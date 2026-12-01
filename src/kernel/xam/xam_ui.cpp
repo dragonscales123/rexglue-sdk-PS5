@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <string>
 #include <vector>
 #include <chrono>
 #include <rex/logging.h>
@@ -469,6 +470,8 @@ extern "C" int sceKernelLoadStartModule(const char* path, size_t args, const voi
                                         uint32_t flags, const void* options, int* result);
 extern "C" int sceKernelDlsym(int handle, const char* symbol, void** address);
 extern "C" int sceUserServiceGetInitialUser(int32_t* user_id);
+extern "C" const char* sceKernelGetFsSandboxRandomWord();
+extern "C" int sceSysmoduleLoadModule(uint32_t id);
 
 // SceImeDialogParam (the PS4 layout, which the PS5 library keeps). Passed
 // inside a larger zeroed block in case this firmware's is longer.
@@ -510,15 +513,32 @@ struct Library {
 const Library& GetLibrary() {
   static Library library = [] {
     Library lib;
+    // An app's sandbox sees the system libraries under /<its random
+    // word>/common/lib, not /system/common/lib.
+    std::vector<std::string> paths;
+    if (const char* word = sceKernelGetFsSandboxRandomWord(); word && *word) {
+      paths.push_back(std::string("/") + word + "/common/lib/libSceImeDialog.sprx");
+    }
+    paths.push_back("/system/common/lib/libSceImeDialog.sprx");
     int handle = -1;
-    for (const char* path :
-         {"libSceImeDialog.sprx", "/system/common/lib/libSceImeDialog.sprx"}) {
-      int start_result = 0;
-      handle = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, &start_result);
-      if (handle > 0) {
-        break;
+    auto try_paths = [&]() {
+      for (const std::string& path : paths) {
+        int start_result = 0;
+        handle = sceKernelLoadStartModule(path.c_str(), 0, nullptr, 0, nullptr, &start_result);
+        if (handle > 0) {
+          REXKRNL_INFO("[ime] loaded {}", path);
+          return true;
+        }
+        REXKRNL_WARN("[ime] can't load {}: {:08X}", path, uint32_t(handle));
       }
-      REXKRNL_WARN("[ime] can't load {}: {:08X}", path, uint32_t(handle));
+      return false;
+    };
+    if (!try_paths()) {
+      // SCE_SYSMODULE_IME_DIALOG (the PS4 number), then the paths again for a
+      // handle to look the functions up in.
+      int sysmodule_result = sceSysmoduleLoadModule(0x0096);
+      REXKRNL_INFO("[ime] sceSysmoduleLoadModule(IME_DIALOG): {:08X}", uint32_t(sysmodule_result));
+      try_paths();
     }
     if (handle <= 0) {
       return lib;
