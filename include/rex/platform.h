@@ -61,7 +61,7 @@
 /**
  * The POSIX sources (*_posix.cpp) serve Linux, macOS and the PS5.
  */
-#define REX_PLATFORM_POSIX (REX_PLATFORM_POSIX || REX_PLATFORM_PS5)
+#define REX_PLATFORM_POSIX (REX_PLATFORM_LINUX || REX_PLATFORM_MAC || REX_PLATFORM_PS5)
 
 /**
  * libc++ without floating-point std::from_chars or std::chrono::clock_cast, and with std::jthread
