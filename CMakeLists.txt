@@ -342,6 +342,11 @@ else ()
 endif ()
 rexglue_group_object_libraries()
 include(cmake/rexglue_sdk.cmake)
+if (PS5)
+  # A static title links the modules the generated table lists (cmake/rex_ps5.cmake).
+  get_property(_rex_ps5_modules GLOBAL PROPERTY REX_PS5_LINKED_MODULES)
+  target_link_libraries(rexsdk INTERFACE ${_rex_ps5_modules})
+endif ()
 
 # Add tests subdirectory if tests are enabled. EXCLUDE_FROM_ALL keeps the test targets out of the
 # default target and out of install, and the rexglue_tests target builds them.

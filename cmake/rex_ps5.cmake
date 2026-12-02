@@ -96,8 +96,8 @@ const StaticModule kStaticModules[] = {
 }  // namespace rex::detail
 " @ONLY)
   target_sources(rexbase PRIVATE "${out}")
-  # The table refers to every listed module, and a title links rexbase: so does the title link
-  # the modules (static libraries may depend on each other in a cycle).
-  target_link_libraries(rexbase INTERFACE ${modules})
+  # The table refers to every listed module, so a title links them all (rex::sdk carries them,
+  # see the top-level CMakeLists.txt): on the desktop they load at run time instead.
+  set_property(GLOBAL PROPERTY REX_PS5_LINKED_MODULES ${modules})
   message(STATUS "PS5: ${count} SDK modules linked statically")
 endfunction ()
