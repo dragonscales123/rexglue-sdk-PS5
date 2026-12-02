@@ -190,7 +190,7 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
   // eat into the flexible budget.
   if (!base_address) {
     void* reserved = nullptr;
-    const size_t bytes = rex::round_up(length, kDirectUnit);
+    const size_t bytes = rex::RoundUp(length, kDirectUnit);
     if (ps5_vrange_reserve(bytes, nullptr, kDirectUnit, &reserved) != 0 || !reserved) {
       return nullptr;
     }
@@ -202,12 +202,12 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
     return reserved;
   }
   if (allocation_type == AllocationType::kReserve) {
-    return ps5_vrange_reserve_at(base_address, rex::round_up(length, kDirectUnit)) == 0
+    return ps5_vrange_reserve_at(base_address, rex::RoundUp(length, kDirectUnit)) == 0
                ? base_address
                : nullptr;
   }
   if (allocation_type == AllocationType::kReserveCommit) {
-    ps5_vrange_reserve_at(base_address, rex::round_up(length, kDirectUnit));
+    ps5_vrange_reserve_at(base_address, rex::RoundUp(length, kDirectUnit));
   }
   return ps5_vrange_commit(base_address, length, int(ToPosixProtectFlags(access))) == 0
              ? base_address
@@ -325,7 +325,7 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
   }
   std::lock_guard<std::mutex> lock(g_mutex);
   Mapping& m = g_mappings[size_t(handle)];
-  if (!m.used || file_offset + length > rex::round_up(m.length, kChunkBytes)) {
+  if (!m.used || file_offset + length > rex::RoundUp(m.length, kChunkBytes)) {
     return nullptr;
   }
 

@@ -136,7 +136,8 @@ REX_KERNEL_API X_STATUS SignalAndWait(TitleRuntime& runtime, const ObjectPin& si
 /** Formats the enum as its underlying integer. */
 template <>
 struct std::formatter<rex::kernel::ObjectType> : std::formatter<rex::u32> {
-  auto format(rex::kernel::ObjectType value, std::format_context& ctx) const {
+  template <class FormatContext>
+  auto format(rex::kernel::ObjectType value, FormatContext& ctx) const {
     return std::formatter<rex::u32>::format(static_cast<rex::u32>(value), ctx);
   }
 };

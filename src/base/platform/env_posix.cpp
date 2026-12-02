@@ -35,6 +35,11 @@ bool UnsetEnvironmentValue(std::string_view name) {
   return ::unsetenv(c_name.c_str()) == 0;
 }
 
+#if REX_PLATFORM_PS5
+// FreeBSD's libc defines environ but its unistd.h declares it only for some feature levels.
+extern "C" char** environ;
+#endif
+
 std::vector<std::pair<std::string, std::string>> EnumerateEnvironment() {
   std::vector<std::pair<std::string, std::string>> out;
   for (char** p = environ; p && *p; ++p) {

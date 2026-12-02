@@ -305,7 +305,8 @@ class UserProfile {
 /** Formats the enum as its underlying integer. */
 template <>
 struct std::formatter<rex::xam::UserProfile::Setting::Type> : std::formatter<rex::i32> {
-  auto format(rex::xam::UserProfile::Setting::Type value, std::format_context& ctx) const {
+  template <class FormatContext>
+  auto format(rex::xam::UserProfile::Setting::Type value, FormatContext& ctx) const {
     return std::formatter<rex::i32>::format(static_cast<rex::i32>(value), ctx);
   }
 };
