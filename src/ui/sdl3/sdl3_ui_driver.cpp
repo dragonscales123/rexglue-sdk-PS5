@@ -626,6 +626,11 @@ void SDL3UIDriver::SetPointerMode(PointerMode mode) {
   if (mode != PointerMode::kLocked || !s.window) {
     return;
   }
+#if REX_PLATFORM_PS5
+  // No mouse and no pointer lock on the console: asking fails, and was logged every time a game
+  // changed its camera mode.
+  return;
+#endif
   SDL_CaptureMouse(true);
   if (SDL_SetWindowRelativeMouseMode(s.window, true)) {
     s.relative = true;
