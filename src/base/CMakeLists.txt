@@ -190,6 +190,8 @@ target_link_libraries(
 
 if (WIN32)
   target_link_libraries(rexbase PRIVATE winmm ws2_32)
+elseif (PS5)
+  # No iconv on the console (utf8_ps5.cpp converts Shift-JIS itself).
 else ()
   find_package(Iconv REQUIRED)
   target_link_libraries(rexbase PUBLIC Iconv::Iconv)
