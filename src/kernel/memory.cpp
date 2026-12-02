@@ -47,6 +47,9 @@
 #if REX_PLATFORM_MAC
 #include <sys/mman.h>
 #endif
+#if REX_PLATFORM_PS5
+#include <ps5platform/shm.h>
+#endif
 
 namespace rex::kernel {
 
@@ -257,6 +260,12 @@ GuestAddressSpace::~GuestAddressSpace() {
   if (mapping_ != rex::memory::kFileMappingHandleInvalid) {
     UnmapViews();
     rex::memory::CloseFileMappingHandle(mapping_, file_name_);
+#if REX_PLATFORM_PS5
+    if (ps5_reserved_base_) {
+      ps5_vrange_release(ps5_reserved_base_, ps5_reserved_size_);
+      ps5_reserved_base_ = nullptr;
+    }
+#endif
     mapping_base_ = nullptr;
     mapping_ = rex::memory::kFileMappingHandleInvalid;
   }
@@ -291,7 +300,16 @@ bool GuestAddressSpace::Initialize() {
     return false;
   }
 
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_PS5
+  // On the PS5, reserve the whole arena in one range first (the console grants a large reservation
+  // at its hint), then place each view in it.
+  if (MapViewsPs5()) {
+    REXSYS_ERROR("Unable to reserve and map the guest arena in direct memory.");
+    REX_ASSERT_ALWAYS();
+    return false;
+  }
+  mapping_base_ = views_.all_views[0];
+#elif REX_PLATFORM_MAC
   if (MapViewsMac()) {
     REXSYS_ERROR("Unable to find a continuous block in the 64bit address space.");
     REX_ASSERT_ALWAYS();
@@ -485,6 +503,47 @@ int GuestAddressSpace::MapViewsMac() {
   return 0;
 }
 #endif  // REX_PLATFORM_MAC
+
+#if REX_PLATFORM_PS5
+int GuestAddressSpace::MapViewsPs5() {
+  REX_ASSERT(rex::CountOf(kViewRanges) == rex::CountOf(views_.all_views));
+  const size_t total_size =
+      static_cast<size_t>(kViewRanges[rex::CountOf(kViewRanges) - 1].virtual_address_end -
+                          kViewRanges[0].virtual_address_start + 1);
+  // 0x10_0000_0000 is where the Lost Odyssey port's arena landed; any base works, the guest only
+  // ever sees offsets.
+  void* reserved = nullptr;
+  const int rc = ps5_vrange_reserve(total_size, reinterpret_cast<void*>(0x1000000000ull),
+                                    system_allocation_granularity_, &reserved);
+  if (rc != 0 || !reserved) {
+    REXSYS_ERROR("MapViewsPs5: reserving 0x{:X} bytes failed: 0x{:08X}", total_size,
+                 static_cast<u32>(rc));
+    return 1;
+  }
+  ps5_reserved_base_ = reserved;
+  ps5_reserved_size_ = total_size;
+  u8* mapping_base = static_cast<u8*>(reserved);
+  // Views and their offsets go by direct-memory units (64 KiB); the 0xE0000000 view's 4 KiB shift
+  // is added in code (REX_PHYSICAL_OFFSET_IN_CODE).
+  const u64 granularity_mask = ~static_cast<u64>(system_allocation_granularity_ - 1);
+  for (size_t n = 0; n < rex::CountOf(kViewRanges); n++) {
+    views_.all_views[n] = reinterpret_cast<u8*>(rex::memory::MapFileView(
+        mapping_, mapping_base + kViewRanges[n].virtual_address_start,
+        kViewRanges[n].virtual_address_end - kViewRanges[n].virtual_address_start + 1,
+        rex::memory::PageAccess::kReadWrite, kViewRanges[n].target_address & granularity_mask));
+    if (!views_.all_views[n]) {
+      REXSYS_ERROR("MapViewsPs5: view {} (guest 0x{:X}) failed", n,
+                   kViewRanges[n].virtual_address_start);
+      UnmapViews();
+      ps5_vrange_release(ps5_reserved_base_, ps5_reserved_size_);
+      ps5_reserved_base_ = nullptr;
+      return 1;
+    }
+  }
+  REXSYS_INFO("Guest arena: 0x{:X} bytes reserved at {} (direct memory)", total_size, reserved);
+  return 0;
+}
+#endif  // REX_PLATFORM_PS5
 
 int GuestAddressSpace::MapViews(u8* mapping_base) {
   REX_ASSERT(rex::CountOf(kViewRanges) == rex::CountOf(views_.all_views));

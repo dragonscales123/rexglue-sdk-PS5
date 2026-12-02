@@ -2,7 +2,7 @@
 #include <rex/platform/exception_handler.h>
 #include <rex/ppc/seh.h>
 
-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
+static_assert(REX_PLATFORM_POSIX, "This file is POSIX-only");
 
 #include <signal.h>
 #include <array>

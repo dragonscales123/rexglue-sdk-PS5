@@ -48,7 +48,7 @@
 // NOLINTNEXTLINE(bugprone-reserved-identifier): Windows SDK macro name
 #define _WINSOCK_DEPRECATED_NO_WARNINGS
 #include <winsock2.h>
-#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+#elif REX_PLATFORM_POSIX
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>

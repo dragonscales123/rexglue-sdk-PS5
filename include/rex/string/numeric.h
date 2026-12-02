@@ -28,7 +28,7 @@
 #include <rex/string/text.h>
 #include <rex/types.h>
 
-#if REX_PLATFORM_MAC
+#if REX_LIBCXX_LIMITED
 #include <locale.h>
 #endif
 
@@ -131,7 +131,7 @@ inline T ParseInteger(const std::string_view value, bool force_hex) {
   return result;
 }
 
-#if REX_PLATFORM_MAC
+#if REX_LIBCXX_LIMITED
 template <typename T>
 inline std::from_chars_result portable_float_from_chars(const char* first, const char* last,
                                                         T& value) {
@@ -201,7 +201,7 @@ inline T ParseFloat(const std::string_view value, bool force_hex) {
     }
     result = std::bit_cast<T>(pun);
   } else {
-#if REX_PLATFORM_MAC
+#if REX_LIBCXX_LIMITED
     auto [p, error] = portable_float_from_chars(range.data(), range.data() + range.size(), result);
 #else
     auto [p, error] = std::from_chars(range.data(), range.data() + range.size(), result,

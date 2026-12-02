@@ -11,6 +11,9 @@
 #include <rex/settings_registry.h>
 
 #include "base/library_name.h"
+#if REX_STATIC_MODULES
+#include "base/static_modules.h"
+#endif
 #include "base/process_control.h"
 
 namespace rex {
@@ -28,6 +31,8 @@ struct Entry {
   std::string label;
   /** The build the library reports, or empty when the library reports none. */
   std::string build;
+  /** A module linked into the title (REX_STATIC_MODULES), with no library of its own. */
+  bool is_static = false;
   std::unique_ptr<IInterfaceFactory> factory;
   bool connected = false;
   bool inited = false;
@@ -258,7 +263,7 @@ struct ModuleGroup::State {
   std::string WithBuilds(std::string message, const Entry* pending = nullptr) const {
     std::vector<std::pair<std::string_view, std::string_view>> builds{{"host", kHostBuild}};
     const auto add = [&](const Entry& entry) {
-      if (entry.library) {
+      if (entry.library || entry.is_static) {
         builds.emplace_back(entry.label, entry.build.empty() ? std::string_view("unknown")
                                                              : std::string_view(entry.build));
       }
@@ -499,10 +504,33 @@ void ModuleGroup::Observe(std::function<void(IModule&, bool)> observer) {
 
 Result<void> ModuleGroup::Load(std::string_view module_name) {
   if (std::ranges::any_of(state_->entries, [&](const std::unique_ptr<Entry>& entry) {
-        return static_cast<bool>(entry->library) && entry->label == module_name;
+        return (static_cast<bool>(entry->library) || entry->is_static) && entry->label == module_name;
       })) {
     return Ok();
   }
+  auto entry = std::make_unique<Entry>();
+  entry->label = std::string(module_name);
+  CreateInterfaceFn create = nullptr;
+  EnumerateInterfacesFn enumerate = nullptr;
+  std::string origin;
+#if REX_STATIC_MODULES
+  // A static title links its modules in; they are found by name in the generated table.
+  const detail::StaticModule* linked = detail::kStaticModules;
+  while (linked->label && module_name != linked->label) {
+    ++linked;
+  }
+  if (!linked->label) {
+    return Err(ErrorCategory::kModule,
+               std::format("module '{}' is not linked into this title", module_name));
+  }
+  entry->is_static = true;
+  if (const char* build = linked->identity()) {
+    entry->build = build;
+  }
+  create = linked->create;
+  enumerate = linked->enumerate;
+  origin = "this title";
+#else
   std::vector<std::filesystem::path> folders;
   const std::filesystem::path file =
       detail::FindLibraryFile(detail::ModuleFileName(module_name), folders);
@@ -514,8 +542,6 @@ Result<void> ModuleGroup::Load(std::string_view module_name) {
     return Err(ErrorCategory::kModule,
                std::format("module '{}' not found in {}", module_name, tried));
   }
-  auto entry = std::make_unique<Entry>();
-  entry->label = std::string(module_name);
   if (!entry->library.Load(file, platform::SymbolResolution::kImmediate)) {
     return Err(ErrorCategory::kModule, state_->WithBuilds(std::format(
                                            "module '{}' failed to load from '{}', {}", module_name,
@@ -527,8 +553,10 @@ Result<void> ModuleGroup::Load(std::string_view module_name) {
       entry->build = build;
     }
   }
-  auto create = entry->library.GetSymbol<CreateInterfaceFn>(kCreateInterfaceSymbol);
-  auto enumerate = entry->library.GetSymbol<EnumerateInterfacesFn>(kEnumerateInterfacesSymbol);
+  create = entry->library.GetSymbol<CreateInterfaceFn>(kCreateInterfaceSymbol);
+  enumerate = entry->library.GetSymbol<EnumerateInterfacesFn>(kEnumerateInterfacesSymbol);
+  origin = file.string();
+#endif
   if (!create || !enumerate) {
     return Err(ErrorCategory::kModule,
                state_->WithBuilds(
@@ -564,7 +592,7 @@ Result<void> ModuleGroup::Load(std::string_view module_name) {
                    entry.get()));
   }
   REXLOG_INFO(
-      "module '{}' loaded from '{}', SDK build {}", module_name, file.string(),
+      "module '{}' loaded from '{}', SDK build {}", module_name, origin,
       entry->build.empty() ? std::string_view("unknown build") : std::string_view(entry->build));
   state_->entries.push_back(std::move(entry));
   state_->RebuildPrivate();

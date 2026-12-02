@@ -290,7 +290,10 @@ std::jthread Spawn(std::string_view name, F&& fn) {
 
 }  // namespace rex::platform
 
-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+#if REX_PLATFORM_PS5
+#include <cstdint>
+#include <vector>
+#elif REX_PLATFORM_POSIX
 #if REX_PLATFORM_MAC && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700
 #endif
@@ -337,7 +340,18 @@ struct REX_API Fiber {
 #if REX_PLATFORM_WIN32
   void* handle_ = nullptr;
   bool is_thread_fiber_ = false;
-#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+#elif REX_PLATFORM_PS5
+  // The console's getcontext() writes a larger context than the SDK's ucontext_t declares, so
+  // fibers switch with a small routine of their own (fiber_posix.cpp) and keep only the suspended
+  // stack pointer.
+  void* sp_ = nullptr;
+  std::vector<u8> stack_;
+  void (*entry_)(void*) = nullptr;
+  void* arg_ = nullptr;
+  bool is_thread_fiber_ = false;
+
+  static void Trampoline();
+#elif REX_PLATFORM_POSIX
   ucontext_t context_{};
   std::vector<u8> stack_;
   void (*entry_)(void*) = nullptr;

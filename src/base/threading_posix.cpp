@@ -14,7 +14,7 @@
 #include <rex/platform/thread.h>
 #include <rex/platform/sync.h>
 
-static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
+static_assert(REX_PLATFORM_POSIX, "This file is POSIX-only");
 
 #include <signal.h>
 
@@ -48,7 +48,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <cstdio>
 
 #include <mach/mach.h>
-#else
+#elif !REX_PLATFORM_PS5
 #include <sys/eventfd.h>
 #endif
 #include <sys/socket.h>
@@ -67,6 +67,12 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include "base/signal_context.h"
 
 #include <sched.h>
+
+#if REX_PLATFORM_PS5
+// FreeBSD spells the Linux _np thread calls its own way.
+#include <pthread_np.h>
+#include <sys/cpuset.h>
+#endif
 
 #if REX_PLATFORM_ANDROID
 #include <dlfcn.h>
@@ -155,7 +161,7 @@ inline timespec DurationToTimeSpec(std::chrono::duration<Rep, Period> duration) 
 enum class SignalType : u8 { kThreadSuspend, kThreadUserCallback, kCount };
 
 int GetSystemSignal(SignalType num) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || REX_PLATFORM_PS5
   // macOS has no realtime signals (SIGRTMIN..SIGRTMAX), so the two user defined signals are used.
   switch (num) {
     case SignalType::kThreadSuspend:
@@ -207,7 +213,7 @@ class SuspendSafeMutex {
 };
 
 SignalType GetSystemSignalType(int num) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || REX_PLATFORM_PS5
   switch (num) {
     case SIGUSR1:
       return SignalType::kThreadSuspend;
@@ -247,6 +253,8 @@ void WidenProcessAffinity() {}
 u32 GetCallerSystemThreadID() {
 #if defined(__APPLE__)
   return static_cast<u32>(pthread_mach_thread_np(pthread_self()));
+#elif REX_PLATFORM_PS5
+  return static_cast<u32>(pthread_getthreadid_np());
 #else
   return static_cast<u32>(syscall(SYS_gettid));
 #endif
@@ -718,7 +726,7 @@ class PosixCondition<Event> : public PosixConditionBase {
     if (poll_read_ != -1) {
       return poll_read_;
     }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || REX_PLATFORM_PS5
     int ends[2];
     if (pipe(ends) != 0) {
       return -1;
@@ -1128,6 +1136,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
         std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
         rex::copy_truncating(result.data(), android_pre_api_26_name_, result.size());
       }
+#elif REX_PLATFORM_PS5
+      pthread_get_name_np(thread_, result.data(), result.size() - 1);
 #else
       if (pthread_getname_np(thread_, result.data(), result.size() - 1) != 0) {
         REX_ASSERT_ALWAYS();
@@ -1146,6 +1156,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
       if (pthread_equal(thread_, pthread_self())) {
         pthread_setname_np(std::string(name).c_str());
       }
+#elif REX_PLATFORM_PS5
+      pthread_set_name_np(thread_, std::string(name).c_str());
 #else
       pthread_setname_np(thread_, std::string(name).c_str());
 #endif
@@ -1167,6 +1179,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
 #if defined(__APPLE__)
   u32 GetSystemID() const { return static_cast<u32>(pthread_mach_thread_np(thread_)); }
+#elif REX_PLATFORM_PS5
+  // pthread_t is a pointer on FreeBSD; its low bits identify the thread well enough for logs and
+  // the guest's thread ids.
+  u32 GetSystemID() const { return static_cast<u32>(reinterpret_cast<uintptr_t>(thread_)); }
 #else
   u32 GetSystemID() const { return static_cast<u32>(thread_); }
 #endif
@@ -1180,6 +1196,19 @@ class PosixCondition<Thread> : public PosixConditionBase {
       return std::numeric_limits<u64>::max();
     }
     return (static_cast<u64>(1) << cpu_count) - 1;
+#elif REX_PLATFORM_PS5
+    cpuset_t cpu_set;
+    CPU_ZERO(&cpu_set);
+    if (pthread_getaffinity_np(thread_, sizeof(cpu_set), &cpu_set) != 0) {
+      return (static_cast<u64>(1) << std::min<u32>(GetLogicalProcessorCount(), 63)) - 1;
+    }
+    u64 result = 0;
+    for (auto i = 0u; i < 64 && i < CPU_SETSIZE; i++) {
+      if (CPU_ISSET(i, &cpu_set)) {
+        result |= u64{1} << i;
+      }
+    }
+    return result;
 #else
     cpu_set_t cpu_set;
 #if REX_PLATFORM_ANDROID
@@ -1206,6 +1235,15 @@ class PosixCondition<Thread> : public PosixConditionBase {
 #if defined(__APPLE__)
     // macOS has no pthread affinity masks, so this does nothing.
     (void)mask;
+#elif REX_PLATFORM_PS5
+    cpuset_t cpu_set;
+    CPU_ZERO(&cpu_set);
+    for (auto i = 0u; i < 64 && i < CPU_SETSIZE; i++) {
+      if (mask & (1ULL << i)) {
+        CPU_SET(i, &cpu_set);
+      }
+    }
+    pthread_setaffinity_np(thread_, sizeof(cpu_set), &cpu_set);
 #else
     cpu_set_t cpu_set;
     CPU_ZERO(&cpu_set);
@@ -1268,8 +1306,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
       return;
     }
 
-#if defined(__APPLE__)
-    // macOS has no sigqueue, so pthread_kill delivers the signal without the sigval payload.
+#if defined(__APPLE__) || REX_PLATFORM_PS5
+    // macOS and the PS5 have no pthread_sigqueue, so pthread_kill delivers the signal without the
+    // sigval payload.
     int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
 #else
     sigval value{};
@@ -2165,6 +2204,8 @@ void Thread::Exit(int exit_code) {
 void SetCurrentThreadName(const std::string_view name) {
 #if defined(__APPLE__)
   pthread_setname_np(std::string(name).c_str());
+#elif REX_PLATFORM_PS5
+  pthread_set_name_np(pthread_self(), std::string(name).c_str());
 #else
   pthread_setname_np(pthread_self(), std::string(name).c_str());
 #endif

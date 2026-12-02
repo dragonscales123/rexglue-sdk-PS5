@@ -823,6 +823,11 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
 #if REX_PLATFORM_MAC
   int MapViewsMac();
 #endif
+#if REX_PLATFORM_PS5
+  int MapViewsPs5();
+  void* ps5_reserved_base_ = nullptr;
+  size_t ps5_reserved_size_ = 0;
+#endif
   int MapViews(u8* mapping_base);
   void UnmapViews();
   bool ReserveMMIOBlocks() const;

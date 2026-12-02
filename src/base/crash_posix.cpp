@@ -115,6 +115,19 @@ bool ReadContext(void* signal_context, HostThreadContext& out, std::string_view&
                              state.__r8,  state.__r9,  state.__r10, state.__r11,
                              state.__r12, state.__r13, state.__r14, state.__r15};
   access = (ucontext->uc_mcontext->__es.__err & kWriteBit) ? "write" : "read";
+#elif REX_PLATFORM_PS5
+  // FreeBSD amd64 (machine/ucontext.h): named mc_* registers.
+  const auto& mc = ucontext->uc_mcontext;
+  out.rip = static_cast<u64>(mc.mc_rip);
+  out.eflags = static_cast<u32>(mc.mc_rflags);
+  const u64 registers[16] = {
+      static_cast<u64>(mc.mc_rax), static_cast<u64>(mc.mc_rcx), static_cast<u64>(mc.mc_rdx),
+      static_cast<u64>(mc.mc_rbx), static_cast<u64>(mc.mc_rsp), static_cast<u64>(mc.mc_rbp),
+      static_cast<u64>(mc.mc_rsi), static_cast<u64>(mc.mc_rdi), static_cast<u64>(mc.mc_r8),
+      static_cast<u64>(mc.mc_r9),  static_cast<u64>(mc.mc_r10), static_cast<u64>(mc.mc_r11),
+      static_cast<u64>(mc.mc_r12), static_cast<u64>(mc.mc_r13), static_cast<u64>(mc.mc_r14),
+      static_cast<u64>(mc.mc_r15)};
+  access = (static_cast<u64>(mc.mc_err) & kWriteBit) ? "write" : "read";
 #else
   const auto& gregs = ucontext->uc_mcontext.gregs;
   out.rip = static_cast<u64>(gregs[REG_RIP]);
@@ -217,6 +230,8 @@ u64 SignalPC(void* signal_context) {
   auto* ucontext = static_cast<ucontext_t*>(signal_context);
 #if REX_ARCH_AMD64 && REX_PLATFORM_MAC
   return ucontext->uc_mcontext->__ss.__rip;
+#elif REX_ARCH_AMD64 && REX_PLATFORM_PS5
+  return static_cast<u64>(ucontext->uc_mcontext.mc_rip);
 #elif REX_ARCH_AMD64
   return static_cast<u64>(ucontext->uc_mcontext.gregs[REG_RIP]);
 #elif REX_PLATFORM_MAC

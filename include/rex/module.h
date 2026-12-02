@@ -432,6 +432,18 @@ inline u32 EnumerateModuleInterfaces(const IModule& module, InterfaceType* out, 
  * @param ModuleClass A class deriving from IModule, with a default constructor. One instance exists
  * as long as the library.
  */
+#if defined(REX_STATIC_MODULE_ID)
+/**
+ * A statically linked module (the PS5, cmake/rex_ps5.cmake): the entry points carry the module's
+ * own suffix, REX_STATIC_MODULE_ID, and the table generated for the title lists them.
+ */
+#define REX_DETAIL_MODULE_CAT2(a, b) a##_##b
+#define REX_DETAIL_MODULE_CAT(a, b) REX_DETAIL_MODULE_CAT2(a, b)
+#define REX_DETAIL_MODULE_SYMBOL(name) REX_DETAIL_MODULE_CAT(name, REX_STATIC_MODULE_ID)
+#else
+#define REX_DETAIL_MODULE_SYMBOL(name) name
+#endif
+
 #define REX_DECLARE_MODULE(ModuleClass)                                                           \
   namespace {                                                                                     \
   using ReXModuleType = ModuleClass;                                                              \
@@ -440,14 +452,14 @@ inline u32 EnumerateModuleInterfaces(const IModule& module, InterfaceType* out, 
     return instance;                                                                              \
   }                                                                                               \
   }                                                                                               \
-  extern "C" REX_DETAIL_EXPORT const char* ReXBuildIdentity() {                                   \
+  extern "C" REX_DETAIL_EXPORT const char* REX_DETAIL_MODULE_SYMBOL(ReXBuildIdentity)() {        \
     return REXGLUE_BUILD_IDENTITY;                                                                \
   }                                                                                               \
-  extern "C" REX_DETAIL_EXPORT ::rex::IInterface* ReXCreateInterface(const char* name,            \
-                                                                     ::rex::u32 version) {        \
+  extern "C" REX_DETAIL_EXPORT ::rex::IInterface* REX_DETAIL_MODULE_SYMBOL(ReXCreateInterface)(    \
+      const char* name, ::rex::u32 version) {                                                     \
     return ::rex::detail::CreateModuleInterface<ModuleClass>(ReXModuleInstance(), name, version); \
   }                                                                                               \
-  extern "C" REX_DETAIL_EXPORT ::rex::u32 ReXEnumerateInterfaces(::rex::InterfaceType* out,       \
-                                                                 ::rex::u32 capacity) {           \
+  extern "C" REX_DETAIL_EXPORT ::rex::u32 REX_DETAIL_MODULE_SYMBOL(ReXEnumerateInterfaces)(        \
+      ::rex::InterfaceType* out, ::rex::u32 capacity) {                                           \
     return ::rex::detail::EnumerateModuleInterfaces(ReXModuleInstance(), out, capacity);          \
   }

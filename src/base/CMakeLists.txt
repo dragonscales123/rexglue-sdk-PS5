@@ -74,8 +74,9 @@ rex_target_pch(rexbase)
 
 rexglue_add_version_resource(rexbase DESCRIPTION "ReXGlue base")
 
-if (APPLE)
-  # Apple's libc++ hides std::jthread behind this flag, and rex::platform::Spawn returns it.
+if (APPLE OR PS5)
+  # Apple's libc++ and the PS5 SDK's libc++ 18 hide std::jthread behind this flag, and
+  # rex::platform::Spawn returns it.
   target_compile_options(rexbase PUBLIC -fexperimental-library)
 endif ()
 
@@ -106,7 +107,13 @@ if (WIN32)
   )
   target_compile_definitions(rexbase PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 elseif (UNIX)
-  # Linux and macOS share the POSIX sources.
+  # Linux, macOS and the PS5 share the POSIX sources. The PS5 keeps guest memory in direct memory
+  # (ps5platform/shm.h) instead of shm_open files.
+  if (PS5)
+    set(REXBASE_MEMORY_SOURCE memory_ps5.cpp)
+  else ()
+    set(REXBASE_MEMORY_SOURCE memory_posix.cpp)
+  endif ()
   target_sources(
     rexbase
     PRIVATE clock_posix.cpp
@@ -118,7 +125,7 @@ elseif (UNIX)
             instance_lock_posix.cpp
             log_sink_posix.cpp
             mapped_memory_posix.cpp
-            memory_posix.cpp
+            ${REXBASE_MEMORY_SOURCE}
             platform/console_posix.cpp
             platform/env_posix.cpp
             platform/file_posix.cpp
@@ -166,6 +173,8 @@ target_include_directories(
 
 if (APPLE)
   target_link_libraries(rexbase PRIVATE pthread)
+elseif (PS5)
+  # libc, libkernel and pthreads come with the title's link (ps5/link-title.sh in the title).
 elseif (UNIX)
   target_link_libraries(rexbase PRIVATE pthread rt dl)
 endif ()

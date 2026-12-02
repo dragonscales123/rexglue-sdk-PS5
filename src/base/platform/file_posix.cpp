@@ -37,6 +37,9 @@ std::filesystem::path GetExecutablePath() {
   std::error_code ec;
   std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
   return ec ? std::filesystem::path(path) : canonical;
+#elif REX_PLATFORM_PS5
+  // A PS5 title runs from its folder mounted at /app0 (no /proc).
+  return std::filesystem::path("/app0/eboot.bin");
 #else
   std::error_code ec;
   std::filesystem::path path = std::filesystem::read_symlink("/proc/self/exe", ec);
@@ -45,6 +48,10 @@ std::filesystem::path GetExecutablePath() {
 }
 
 std::filesystem::path GetLibraryFolder() {
+#if REX_PLATFORM_PS5
+  // One static title: the "library" is the title itself.
+  return GetExecutableFolder();
+#else
   Dl_info info{};
   if (dladdr(reinterpret_cast<const void*>(&GetLibraryFolder), &info) != 0 &&
       info.dli_fname != nullptr) {
@@ -55,6 +62,7 @@ std::filesystem::path GetLibraryFolder() {
     }
   }
   return GetExecutableFolder();
+#endif
 }
 
 namespace {

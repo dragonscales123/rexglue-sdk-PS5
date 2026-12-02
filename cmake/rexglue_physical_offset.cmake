@@ -16,7 +16,12 @@ elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|ARM64|arm64)$")
   set(_rex_offset_arm64 TRUE)
 endif ()
 
-if (APPLE AND _rex_offset_arm64)
+if (PS5)
+  # The PS5 maps direct memory in 64 KiB units, so the view cannot start at physical 0x1000: the
+  # offset is always added in code there. Generating code without it broke XAudio at boot (the
+  # kernel's writes landed 4 KiB away from where the recompiled code read them).
+  set(REX_PHYSICAL_OFFSET_IN_CODE ON)
+elseif (APPLE AND _rex_offset_arm64)
   set(REX_PHYSICAL_OFFSET_IN_CODE ON)
 elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _rex_offset_arm64)
   set(_rex_offset_default OFF)

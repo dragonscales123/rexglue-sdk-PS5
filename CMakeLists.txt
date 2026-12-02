@@ -183,6 +183,12 @@ if (WIN32)
   else ()
     message(FATAL_ERROR "Unsupported Windows architecture: ${REX_TARGET_PROCESSOR}")
   endif ()
+elseif (PS5)
+  # PS5 payload SDK toolchain (toolchain/prospero.cmake). CMAKE_SYSTEM_NAME is FreeBSD there, so
+  # this comes before the generic UNIX branch. The title is one static executable, with the SDK's
+  # modules linked in (cmake/rex_ps5.cmake).
+  set(REX_PLATFORM "ps5-amd64")
+  add_compile_definitions(REX_STATIC_MODULES=1)
 elseif (UNIX AND NOT APPLE)
   if (REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
     set(REX_PLATFORM "linux-amd64")
@@ -301,6 +307,10 @@ add_compile_options(
   -Wall -Wextra -Wshadow -Wshadow-field -Wshadow-field-in-constructor-modified -Werror
 )
 
+if (PS5)
+  include(cmake/rex_ps5.cmake)
+  set(REX_PS5_STATIC_MODULES ON)
+endif ()
 add_subdirectory(src/base)
 add_subdirectory(src/xenos)
 add_subdirectory(src/ppc)
@@ -314,8 +324,22 @@ add_subdirectory(src/kernel)
 add_subdirectory(src/xam)
 add_subdirectory(src/xbdm)
 add_subdirectory(src/app)
-add_subdirectory(src/codegen)
-add_subdirectory(src/rexglue)
+if (PS5)
+  set(REX_PS5_STATIC_MODULES OFF)
+  rex_ps5_generate_module_table()
+  # The recompiler runs on the build host, never on the console: a cross build imports the host's
+  # rexglue, built from this same tree.
+  set(REXGLUE_HOST_TOOL "" CACHE FILEPATH "Host-built rexglue for a PS5 cross build")
+  if (NOT REXGLUE_HOST_TOOL)
+    message(FATAL_ERROR "PS5 build: set REXGLUE_HOST_TOOL to a host rexglue built from this tree")
+  endif ()
+  add_executable(rexglue IMPORTED GLOBAL)
+  set_target_properties(rexglue PROPERTIES IMPORTED_LOCATION "${REXGLUE_HOST_TOOL}")
+  add_executable(rex::rexglue ALIAS rexglue)
+else ()
+  add_subdirectory(src/codegen)
+  add_subdirectory(src/rexglue)
+endif ()
 rexglue_group_object_libraries()
 include(cmake/rexglue_sdk.cmake)
 
@@ -326,7 +350,10 @@ if (REXGLUE_BUILD_TESTS)
   add_subdirectory(tests EXCLUDE_FROM_ALL)
 endif ()
 
-include(cmake/rexglue_link_audit.cmake)
+if (NOT PS5)
+  # The audits check the boundaries between the shared libraries, which a static PS5 title has none of.
+  include(cmake/rexglue_link_audit.cmake)
+endif ()
 include(cmake/rexglue_third_party.cmake)
 
 # Print configuration summary
@@ -346,7 +373,10 @@ message(STATUS "===========================================")
 include(cmake/rexglue_export_targets.cmake)
 
 # SDK install/export rules (skipped when consumed as a subdirectory)
-if (PROJECT_IS_TOP_LEVEL)
+if (PROJECT_IS_TOP_LEVEL AND PS5)
+  # A PS5 tree is only ever consumed as a subdirectory of a title; built on its own it just
+  # compiles the libraries (no install or package export).
+elseif (PROJECT_IS_TOP_LEVEL)
   include(cmake/rexglue_devenv.cmake)
   include(cmake/rexglue_install.cmake)
 else ()

@@ -383,7 +383,7 @@ inline ppc::Vec128 from_string<ppc::Vec128>(const std::string_view value, bool f
         REX_ASSERT_ALWAYS();
         return ppc::Vec128();
       }
-#if REX_PLATFORM_MAC
+#if REX_LIBCXX_LIMITED
       auto result = detail::portable_float_from_chars(p, end, v.f32[i]);
 #else
       auto result = std::from_chars(p, end, v.f32[i], std::chars_format::general);
