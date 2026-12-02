@@ -57,6 +57,7 @@ rex_target_headers(
   rexbase
   TOP
   DIRS
+  detail
   logging
   memory
   platform
