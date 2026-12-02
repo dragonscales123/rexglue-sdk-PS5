@@ -8,6 +8,7 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <rex/platform.h>
 #include <rex/platform/process.h>
 
 #include <format>
@@ -31,6 +32,12 @@ struct detail::LockHandle {
 };
 
 Result<InstanceLock> InstanceLock::Acquire(std::string_view name) {
+#if REX_PLATFORM_PS5
+  // The console runs one copy of a title at a time, and a title may not write /tmp: the lock is
+  // the system's own. An empty handle owns no file.
+  (void)name;
+  return InstanceLock(std::make_unique<detail::LockHandle>());
+#endif
   const std::string runtime_dir = GetEnvironmentValue("XDG_RUNTIME_DIR").value_or("");
   const std::string_view directory = runtime_dir.empty() ? std::string_view("/tmp") : runtime_dir;
   const std::string path = std::format("{}/rex-{}.lock", directory, name);
