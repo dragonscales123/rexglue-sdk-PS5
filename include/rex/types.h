@@ -14,6 +14,7 @@
 #pragma once
 
 #include <atomic>
+#include <rex/detail/atomic_ref_compat.h>
 #include <bit>
 #include <compare>
 #include <concepts>
