@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cstdlib>
 #include <csignal>
 #include <mutex>
 #include <optional>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include <rex/app/app.h>
+#include <rex/logging/log_category.h>
 #include <rex/platform/process.h>
 #include <rex/platform/thread.h>
 #include <rex/utility.h>
@@ -85,6 +87,15 @@ void ResetTeardown() {}
 }  // namespace
 
 void RequestShutdown(i32 exit_code) {
+#if REX_PLATFORM_PS5
+  // The PS5 reclaims the whole title when it closes, so there is nothing to tear down, and tearing
+  // down the renderer and guest threads there crashed on the way out. Saves and settings are on
+  // disk already: flush the log and hand back to the system (a title turns _Exit into
+  // sceSystemServiceLoadExec("exit")).
+  REXLOG_INFO("Shutdown requested (exit {}): returning to the PS5 system", exit_code);
+  rex::log::Flush();
+  std::_Exit(exit_code);
+#endif
   u64 expected = 0;
   g_request.compare_exchange_strong(expected, kRequestedBit | static_cast<u32>(exit_code));
   std::lock_guard lock(g_state_mutex);

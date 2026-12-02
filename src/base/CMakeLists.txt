@@ -111,8 +111,11 @@ elseif (UNIX)
   # (ps5platform/shm.h) instead of shm_open files.
   if (PS5)
     set(REXBASE_MEMORY_SOURCE memory_ps5.cpp)
+    # No iconv in its libc: Shift-JIS from a table (cp932_table.inc).
+    set(REXBASE_UTF8_SOURCE utf8_ps5.cpp)
   else ()
     set(REXBASE_MEMORY_SOURCE memory_posix.cpp)
+    set(REXBASE_UTF8_SOURCE utf8_posix.cpp)
   endif ()
   target_sources(
     rexbase
@@ -134,7 +137,7 @@ elseif (UNIX)
             socket_posix.cpp
             system_posix.cpp
             threading_posix.cpp
-            utf8_posix.cpp
+            ${REXBASE_UTF8_SOURCE}
   )
   if (APPLE)
     target_sources(rexbase PRIVATE platform/locale_mac.cpp)
