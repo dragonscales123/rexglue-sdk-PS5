@@ -74,7 +74,16 @@ constexpr std::array<Preset, 3> kPresets = {{
     {"Quality", {1, 5, 1, 1}},
 }};
 
-enum Row { kRowPreset, kRowScale, kRowAniso, kRowAa, kRowFps, kRowFrameGen, kRowCount };
+enum Row {
+  kRowPreset,
+  kRowScale,
+  kRowAniso,
+  kRowAa,
+  kRowFps,
+  kRowFrameGen,
+  kRowFrameGenDetail,
+  kRowCount
+};
 
 // Kept across openings of the menu within a run.
 struct State {
@@ -86,6 +95,10 @@ struct State {
   // Frame generation (Lossless Scaling, needs the player's Lossless.dll). It
   // holds the game at 30 fps; the cap it replaced comes back when it's off.
   bool frame_gen = false;
+  // LSFG 3.1's quality shader set (less ghosting, more GPU) over the
+  // performance set; optical flow at half resolution (the least GPU).
+  bool frame_gen_quality = false;
+  bool frame_gen_half_flow = false;
   int fps_before_frame_gen = 1;
 } state;
 
@@ -133,12 +146,25 @@ void LoadFromFlags() {
   } else {
     v.fps = FlagInt("guest_vblank_multiplier", 1) >= 2 ? 1 : 0;
   }
-  state.frame_gen = rex::cvar::GetFlagByName("frame_generation") == "lossless";
+  const std::string frame_gen_mode = rex::cvar::GetFlagByName("frame_generation");
+  state.frame_gen = frame_gen_mode == "lossless" || frame_gen_mode == "lossless_quality";
+  state.frame_gen_quality = frame_gen_mode == "lossless_quality";
+  {
+    const std::string flow = rex::cvar::GetFlagByName("lsfg_flow_scale");
+    state.frame_gen_half_flow = !flow.empty() && std::strtod(flow.c_str(), nullptr) < 0.75;
+  }
   if (state.frame_gen) {
     v.fps = 0;
   }
   state.running_scale = v.scale;
   state.loaded = true;
+}
+
+const char* FrameGenModeValue() {
+  if (!state.frame_gen) {
+    return "off";
+  }
+  return state.frame_gen_quality ? "lossless_quality" : "lossless";
 }
 
 void ApplyLive(const Values& v) {
@@ -147,7 +173,8 @@ void ApplyLive(const Values& v) {
   rex::cvar::SetFlagByName("swap_post_effect", kAaValues[v.aa]);
   rex::cvar::SetFlagByName("vsync", v.fps == 2 ? "false" : "true");
   rex::cvar::SetFlagByName("guest_vblank_multiplier", v.fps == 0 ? "1" : "2");
-  rex::cvar::SetFlagByName("frame_generation", state.frame_gen ? "lossless" : "off");
+  rex::cvar::SetFlagByName("frame_generation", FrameGenModeValue());
+  rex::cvar::SetFlagByName("lsfg_flow_scale", state.frame_gen_half_flow ? "0.5" : "1.0");
 }
 
 bool LosslessDllPresent() {
@@ -188,10 +215,11 @@ bool Save(const Values& v) {
                "REX_SWAP_POST_EFFECT=%s\n"
                "REX_VSYNC=%s\n"
                "REX_GUEST_VBLANK_MULTIPLIER=%d\n"
-               "REX_FRAME_GENERATION=%s\n",
+               "REX_FRAME_GENERATION=%s\n"
+               "REX_LSFG_FLOW_SCALE=%s\n",
                scale, scale, kAnisoOptions[v.aniso].value, kAaValues[v.aa],
-               v.fps == 2 ? "false" : "true", v.fps == 0 ? 1 : 2,
-               state.frame_gen ? "lossless" : "off");
+               v.fps == 2 ? "false" : "true", v.fps == 0 ? 1 : 2, FrameGenModeValue(),
+               state.frame_gen_half_flow ? "0.5" : "1.0");
   const bool write_ok = std::fflush(file) == 0;
   const bool close_ok = std::fclose(file) == 0;
   if (!write_ok || !close_ok || std::rename(temp_path.c_str(), path.c_str()) != 0) {
@@ -201,7 +229,7 @@ bool Save(const Values& v) {
   }
   REXLOG_INFO("[menu] saved: scale {}x, aniso {}, aa {}, fps {}, frame generation {}", scale,
               kAnisoOptions[v.aniso].value, kAaValues[v.aa], kFpsLabels[v.fps],
-              state.frame_gen ? "lossless" : "off");
+              FrameGenModeValue());
   return true;
 }
 
@@ -256,20 +284,29 @@ void Change(int row, int direction) {
       }
       v.fps = Step(v.fps, int(kFpsLabels.size()), direction);
       break;
-    case kRowFrameGen:
-      if (!state.frame_gen) {
-        if (!LosslessDllPresent()) {
-          state.status = "Copy your own Lossless.dll (Lossless Scaling) next to eboot.bin first.";
-          return;
-        }
-        state.frame_gen = true;
+    case kRowFrameGen: {
+      // Off -> Lossless -> Lossless Quality (right; left goes back).
+      int mode = !state.frame_gen ? 0 : (state.frame_gen_quality ? 2 : 1);
+      const int new_mode = Step(mode, 3, direction);
+      if (mode == 0 && new_mode != 0 && !LosslessDllPresent()) {
+        state.status = "Copy your own Lossless.dll (Lossless Scaling) next to eboot.bin first.";
+        return;
+      }
+      if (mode == 0 && new_mode != 0) {
         state.fps_before_frame_gen = v.fps;
         v.fps = 0;
-      } else {
-        state.frame_gen = false;
+      } else if (mode != 0 && new_mode == 0) {
         v.fps = state.fps_before_frame_gen;
       }
+      state.frame_gen = new_mode != 0;
+      state.frame_gen_quality = new_mode == 2;
       state.values = v;
+      ApplyLive(v);
+      state.status = Save(v) ? "Saved" : "Couldn't save the settings file";
+      return;
+    }
+    case kRowFrameGenDetail:
+      state.frame_gen_half_flow = !state.frame_gen_half_flow;
       ApplyLive(v);
       state.status = Save(v) ? "Saved" : "Couldn't save the settings file";
       return;
@@ -345,15 +382,20 @@ void GraphicsMenuDialog::OnDraw(ImGuiIO& io) {
     ImGui::SetWindowFontScale(tv_scale);
     const Values& v = state.values;
     const int preset = PresetIndex(v);
-    const char* labels[kRowCount] = {"Quick preset",  "Internal resolution", "Texture filtering",
-                                     "Anti-aliasing", "Frame rate cap",      "Frame generation"};
+    const char* labels[kRowCount] = {"Quick preset",     "Internal resolution",
+                                     "Texture filtering", "Anti-aliasing",
+                                     "Frame rate cap",   "Frame generation",
+                                     "Frame gen detail"};
     const char* values[kRowCount] = {
         preset >= 0 ? kPresets[preset].label : "Custom",
         kScaleOptions[v.scale].label,
         kAnisoOptions[v.aniso].label,
         kAaLabels[v.aa],
         kFpsLabels[v.fps],
-        state.frame_gen ? "Lossless (30 -> 60)" : "Off",
+        !state.frame_gen ? "Off"
+        : state.frame_gen_quality ? "Lossless Quality (30 -> 60)"
+                                  : "Lossless (30 -> 60)",
+        state.frame_gen_half_flow ? "Half (faster)" : "Full",
     };
     const ImVec4 selected_color(1.0f, 0.82f, 0.3f, 1.0f);
     const ImVec4 dim_color(0.7f, 0.7f, 0.7f, 1.0f);
@@ -386,6 +428,9 @@ void GraphicsMenuDialog::OnDraw(ImGuiIO& io) {
     }
     if (state.frame_gen) {
       ImGui::TextColored(dim_color, "Frame generation: smoother, with a little more input lag.");
+      if (state.frame_gen_quality) {
+        ImGui::TextColored(dim_color, "Quality: less shimmer around moving things, more GPU time.");
+      }
     }
     if (!state.status.empty()) {
       ImGui::TextColored(dim_color, "%s", state.status.c_str());

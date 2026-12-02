@@ -117,7 +117,31 @@ if(REXGLUE_USE_VULKAN AND PS5)
         vulkan/lsfg/lsfg_shaders.cpp
         vulkan/lsfg/lsfg_translate.cpp
         vulkan/lsfg/lsfg_vk.cpp
+        vulkan/lsfg/lsfg_rex_performance.cpp
     )
+    # LSFG 3.1's quality shader set: the same sources with ps5-mvfg's quality
+    # patch (patch_lsfg_quality.py), in namespace lsfg_quality so both link.
+    set(REXUI_LSFG_QUALITY_SOURCES
+        vulkan/lsfg_quality/lossless_dll.cpp
+        vulkan/lsfg_quality/lsfg_alpha.cpp
+        vulkan/lsfg_quality/lsfg_backend.cpp
+        vulkan/lsfg_quality/lsfg_beta.cpp
+        vulkan/lsfg_quality/lsfg_chain.cpp
+        vulkan/lsfg_quality/lsfg_common.cpp
+        vulkan/lsfg_quality/lsfg_delta.cpp
+        vulkan/lsfg_quality/lsfg_dispatch.cpp
+        vulkan/lsfg_quality/lsfg_gamma.cpp
+        vulkan/lsfg_quality/lsfg_generate.cpp
+        vulkan/lsfg_quality/lsfg_mipmaps.cpp
+        vulkan/lsfg_quality/lsfg_shaders.cpp
+        vulkan/lsfg_quality/lsfg_translate.cpp
+        vulkan/lsfg_quality/lsfg_vk.cpp
+        vulkan/lsfg_quality/lsfg_rex_quality.cpp
+    )
+    list(APPEND REXUI_SOURCES ${REXUI_LSFG_QUALITY_SOURCES})
+    set_source_files_properties(${REXUI_LSFG_QUALITY_SOURCES} PROPERTIES
+        COMPILE_DEFINITIONS "lsfg=lsfg_quality"
+        SKIP_PRECOMPILE_HEADERS ON)
     set(REXUI_HAS_LSFG ON)
 endif()
 

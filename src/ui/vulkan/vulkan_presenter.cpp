@@ -32,9 +32,7 @@
 #include <rex/ui/vulkan/util.h>
 
 #if defined(REX_HAS_LSFG) && REX_HAS_LSFG
-#include "lsfg/lossless_dll.h"
-#include "lsfg/lsfg_backend.h"
-#include "lsfg/lsfg_dispatch.h"
+#include "lsfg/lsfg_rex.h"
 #endif
 
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
@@ -74,10 +72,11 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
                     "Allow FIFO relaxed present mode");
 
 REXCVAR_DEFINE_STRING(frame_generation, "off", "UI/Presenter",
-                      "Frame generation: off, or lossless (Lossless Scaling's LSFG: one generated "
-                      "frame between each two of the game's; needs the player's own Lossless.dll "
-                      "next to the executable). Best with the game capped at half the display rate.")
-    .allowed({"off", "lossless"})
+                      "Frame generation: off, lossless or lossless_quality (Lossless Scaling's "
+                      "LSFG, its performance or LSFG 3.1 quality shader set: one generated frame "
+                      "between each two of the game's; needs the player's own Lossless.dll next to "
+                      "the executable). Best with the game capped at half the display rate.")
+    .allowed({"off", "lossless", "lossless_quality"})
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_STRING(lossless_dll_path, "", "UI/Presenter",
                       "Lossless.dll for frame generation (empty: next to the executable)")
@@ -1591,8 +1590,6 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
 // shows for one display refresh: a game capped at 30 fps fills 60.
 struct VulkanPresenter::FrameGenState {
 #if defined(REX_HAS_LSFG) && REX_HAS_LSFG
-  enum class Load { kNotTried, kOk, kFailed };
-
   explicit FrameGenState(const VulkanDevice* vulkan_device) : device(vulkan_device) {}
   ~FrameGenState() {
     backend.reset();
@@ -1604,11 +1601,13 @@ struct VulkanPresenter::FrameGenState {
   }
 
   const VulkanDevice* device;
-  Load load = Load::kNotTried;
-  lsfg::ShaderModules modules;
+  std::string dll_path;
   VmaAllocator allocator = VK_NULL_HANDLE;
-  std::unique_ptr<lsfg::Backend> backend;
+  std::unique_ptr<lsfg_rex::Backend> backend;
+  // What the backend was made for, or failed with.
   VkExtent2D backend_extent = {};
+  bool backend_quality = false;
+  float backend_flow_scale = 0.0f;
   bool backend_failed = false;
   // A2B10G10R10 copies painted like guest output images.
   std::shared_ptr<GuestOutputImage> generated;
@@ -1639,7 +1638,9 @@ std::shared_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::FrameGenSele
   (void)paint_submission_index;
   return guest_image;
 #else
-  const bool enabled = REXCVAR_GET(frame_generation) == "lossless";
+  const std::string& mode = REXCVAR_GET(frame_generation);
+  const bool enabled = mode == "lossless" || mode == "lossless_quality";
+  const bool quality = mode == "lossless_quality";
   FrameGenState* fg = frame_gen_.get();
   if (!enabled) {
     if (fg && (fg->backend || fg->generated || fg->real)) {
@@ -1661,34 +1662,24 @@ std::shared_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::FrameGenSele
     fg = frame_gen_.get();
   }
 
-  if (fg->load == FrameGenState::Load::kNotTried) {
-    std::string path = REXCVAR_GET(lossless_dll_path);
-    if (path.empty()) {
-      path = lsfg::FindLosslessDll(rex::filesystem::GetExecutableFolder().string());
+  if (fg->dll_path.empty()) {
+    fg->dll_path = REXCVAR_GET(lossless_dll_path);
+    if (fg->dll_path.empty()) {
+      fg->dll_path =
+          lsfg_rex::FindLosslessDll(rex::filesystem::GetExecutableFolder().string());
     }
-    uint64_t size = 0;
-    const lsfg::LosslessStatus status = lsfg::LoadShaderModules(path, fg->modules, &size);
-    if (status == lsfg::LosslessStatus::Ok) {
-      fg->load = FrameGenState::Load::kOk;
-      REXLOG_INFO("[lsfg] {} ({} bytes): {} shaders", path, size, fg->modules.size());
-    } else {
-      fg->load = FrameGenState::Load::kFailed;
-      fg->modules.clear();
-      REXLOG_WARN("[lsfg] {}: {} - frame generation stays off", path,
-                  lsfg::LosslessStatusText(status));
-    }
-  }
-  if (fg->load != FrameGenState::Load::kOk) {
-    frame_gen_wants_ui_thread_paint_.store(false, std::memory_order_relaxed);
-    return guest_image;
   }
 
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkExtent2D extent = guest_image->extent();
-  const bool extent_changed = fg->backend_extent.width != extent.width ||
-                              fg->backend_extent.height != extent.height;
-  if (!fg->backend || extent_changed) {
-    if (fg->backend_failed && !extent_changed) {
+  const float flow_scale = std::clamp(float(REXCVAR_GET(lsfg_flow_scale)), 0.25f, 1.0f);
+  const bool config_changed = fg->backend_extent.width != extent.width ||
+                              fg->backend_extent.height != extent.height ||
+                              fg->backend_quality != quality ||
+                              fg->backend_flow_scale != flow_scale;
+  if (!fg->backend || config_changed) {
+    if (fg->backend_failed && !config_changed) {
+      frame_gen_wants_ui_thread_paint_.store(false, std::memory_order_relaxed);
       return guest_image;
     }
     paint_context_.submission_tracker.AwaitSubmissionCompletion(fg->last_use_submission);
@@ -1699,24 +1690,28 @@ std::shared_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::FrameGenSele
     fg->pending_real = false;
     fg->last_serial = 0;
     fg->backend_extent = extent;
+    fg->backend_quality = quality;
+    fg->backend_flow_scale = flow_scale;
     fg->backend_failed = true;
+    frame_gen_wants_ui_thread_paint_.store(false, std::memory_order_relaxed);
     if (fg->allocator == VK_NULL_HANDLE) {
-      lsfg::SetDispatch(vulkan_device_);
       fg->allocator = CreateVmaAllocator(vulkan_device_, false);
       if (fg->allocator == VK_NULL_HANDLE) {
         REXLOG_WARN("[lsfg] can't create a memory allocator - frame generation stays off");
         return guest_image;
       }
     }
-    const float flow_scale =
-        std::clamp(float(REXCVAR_GET(lsfg_flow_scale)), 0.25f, 1.0f);
-    auto backend = std::make_unique<lsfg::Backend>();
     std::string error;
-    if (!backend->Create(vulkan_device_->physical_device(), vulkan_device_->device(),
-                         fg->allocator, fg->modules, extent.width, extent.height,
-                         VK_FORMAT_R8G8B8A8_UNORM, flow_scale, error)) {
-      REXLOG_WARN("[lsfg] can't start frame generation at {}x{}: {}", extent.width,
-                  extent.height, error);
+    std::unique_ptr<lsfg_rex::Backend> backend =
+        quality ? lsfg_rex::CreateQuality(vulkan_device_, fg->allocator, fg->dll_path,
+                                          extent.width, extent.height, VK_FORMAT_R8G8B8A8_UNORM,
+                                          flow_scale, error)
+                : lsfg_rex::CreatePerformance(vulkan_device_, fg->allocator, fg->dll_path,
+                                              extent.width, extent.height,
+                                              VK_FORMAT_R8G8B8A8_UNORM, flow_scale, error);
+    if (!backend) {
+      REXLOG_WARN("[lsfg] can't start {} frame generation at {}x{}: {} - it stays off",
+                  quality ? "quality" : "performance", extent.width, extent.height, error);
       return guest_image;
     }
     std::unique_ptr<GuestOutputImage> generated =
@@ -1731,8 +1726,9 @@ std::shared_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::FrameGenSele
     fg->generated = std::move(generated);
     fg->real = std::move(real);
     fg->backend_failed = false;
-    REXLOG_INFO("[lsfg] frame generation on at {}x{}, flow scale {:.2f}; {}", extent.width,
-                extent.height, flow_scale, fg->backend->Notes());
+    REXLOG_INFO("[lsfg] {} frame generation on at {}x{}, flow scale {:.2f}; {}",
+                quality ? "quality" : "performance", extent.width, extent.height, flow_scale,
+                fg->backend->Notes());
   }
 
   frame_gen_wants_ui_thread_paint_.store(true, std::memory_order_relaxed);
