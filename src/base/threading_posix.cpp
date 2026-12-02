@@ -1882,7 +1882,25 @@ WaitResult WaitSockets(std::span<const SocketWait> sockets, bool alertable,
                                          std::chrono::steady_clock::duration::zero()));
       left_ptr = &left;
     }
+#if REX_PLATFORM_PS5
+    // The console's libc exports no ppoll: swap the mask around poll instead. A callback signal
+    // that lands between the swap and the poll runs its handler first and is dispatched at the
+    // next wake rather than this one (alertable socket waits only).
+    int poll_timeout = -1;
+    if (left_ptr) {
+      poll_timeout = static_cast<int>(
+          std::min<long long>(left.tv_sec * 1000LL + (left.tv_nsec + 999999) / 1000000,
+                              static_cast<long long>(std::numeric_limits<int>::max())));
+    }
+    sigset_t poll_saved;
+    pthread_sigmask(SIG_SETMASK, &during, &poll_saved);
+    const int ready = poll(fds.data(), fds.size(), poll_timeout);
+    const int poll_errno = errno;
+    pthread_sigmask(SIG_SETMASK, &poll_saved, nullptr);
+    errno = poll_errno;
+#else
     const int ready = ppoll(fds.data(), fds.size(), left_ptr, &during);
+#endif
     if (ready > 0) {
       result = WaitResult::kSuccess;
       break;

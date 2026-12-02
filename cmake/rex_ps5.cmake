@@ -4,7 +4,7 @@
 # The SDK's runtime is a set of shared-library modules found with dlopen on the desktop, so on the
 # PS5 every SDK library that would be SHARED is built STATIC instead, and every one that declares a
 # module (REX_DECLARE_MODULE) is listed in a table compiled into rexbase. ModuleGroup::Load finds
-# modules in that table (src/base/static_modules.cpp) instead of on disk.
+# modules in that table (base/static_modules.h) instead of on disk.
 include_guard(GLOBAL)
 
 # While REX_PS5_STATIC_MODULES is ON, add_library(<name> SHARED ...) builds a static library and
@@ -43,6 +43,7 @@ function (rex_ps5_generate_module_table)
   set(declarations "")
   set(entries "")
   set(count 0)
+  set(modules "")
   foreach (target IN LISTS candidates)
     if (target IN_LIST REX_PS5_EXCLUDED_MODULES)
       set_target_properties(${target} PROPERTIES EXCLUDE_FROM_ALL ON)
@@ -75,6 +76,7 @@ function (rex_ps5_generate_module_table)
     string(APPEND entries
       "    {\"${target}\", &ReXBuildIdentity_${id}, &ReXCreateInterface_${id}, "
       "&ReXEnumerateInterfaces_${id}},\n")
+    list(APPEND modules ${target})
     math(EXPR count "${count} + 1")
   endforeach ()
   set(out "${CMAKE_BINARY_DIR}/generated/rex_static_module_table.cpp")
@@ -94,5 +96,8 @@ const StaticModule kStaticModules[] = {
 }  // namespace rex::detail
 " @ONLY)
   target_sources(rexbase PRIVATE "${out}")
+  # The table refers to every listed module, and a title links rexbase: so does the title link
+  # the modules (static libraries may depend on each other in a cycle).
+  target_link_libraries(rexbase INTERFACE ${modules})
   message(STATUS "PS5: ${count} SDK modules linked statically")
 endfunction ()
