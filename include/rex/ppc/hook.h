@@ -139,7 +139,18 @@
  * REX_EXPORT_STUB(__imp__AniBlockOnAnimation);
  * @endcode
  */
+#if defined(REX_STATIC_MODULES) && REX_STATIC_MODULES
+// A statically linked title (the PS5) links the SDK's export stubs into the same image as the
+// title's own hooks. On the desktop the title's definition wins because the stubs sit in a shared
+// library; here they are weak, so a title hook of the same name replaces the stub.
+#define REX_EXPORT_STUB(name)                                                   \
+  extern "C" __attribute__((weak)) REX_DETAIL_ENTRY_EXPORT REX_FUNC(name) {     \
+    static constinit ::std::atomic_flag rex_stub_seen_;                         \
+    ::rex::log::detail::WriteStub(::rex::log::cpu, rex_stub_seen_, #name, {});  \
+  }
+#else
 #define REX_EXPORT_STUB(name) REX_STUB(name)
+#endif
 
 /**
  * Defines a stub that returns a fixed value and whose symbol a kernel export table links against.
@@ -151,7 +162,18 @@
  * REX_EXPORT_STUB_RETURN(__imp__DmRegisterCommandProcessorEx, 0);
  * @endcode
  */
+#if defined(REX_STATIC_MODULES) && REX_STATIC_MODULES
+#define REX_EXPORT_STUB_RETURN(name, value)                                                \
+  extern "C" __attribute__((weak)) REX_DETAIL_ENTRY_EXPORT REX_FUNC(name) {                \
+    static constinit ::std::atomic_flag rex_stub_seen_;                                    \
+    const auto rex_stub_value_ = (value);                                                  \
+    ::rex::log::detail::WriteStubValue(::rex::log::cpu, rex_stub_seen_, #name,             \
+                                       static_cast<::rex::u32>(rex_stub_value_));          \
+    ctx.r3.u64 = rex_stub_value_;                                                          \
+  }
+#else
 #define REX_EXPORT_STUB_RETURN(name, value) REX_STUB_RETURN(name, value)
+#endif
 
 /**
  * Declares a typed callable import of a recompiled function, with internal linkage so it cannot
