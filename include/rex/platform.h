@@ -340,7 +340,13 @@
  * extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(__imp__NtClose) {}
  * @endcode
  */
-#if defined(REX_BUILDING_KERNEL)
+#if defined(REX_STATIC_MODULES) && REX_STATIC_MODULES
+// A statically linked title (the PS5) links the SDK's entry points (hooks, export stubs and
+// forwards) into the same image as the title's own code. On the desktop a title definition of the
+// same name wins because the SDK's sit in a shared library; here the SDK's are weak, so it still
+// does (re:Blue's D3D hooks, and recompiled game functions that share a kernel export's name).
+#define REX_DETAIL_ENTRY_EXPORT __attribute__((weak))
+#elif defined(REX_BUILDING_KERNEL)
 #define REX_DETAIL_ENTRY_EXPORT REX_KERNEL_API
 #else
 #define REX_DETAIL_ENTRY_EXPORT
