@@ -285,8 +285,9 @@ void Change(int row, int direction) {
       v.fps = Step(v.fps, int(kFpsLabels.size()), direction);
       break;
     case kRowFrameGen: {
-      // Off -> Lossless -> Lossless Quality (right; left goes back).
-      int mode = !state.frame_gen ? 0 : (state.frame_gen_quality ? 2 : 1);
+      // Off -> Lossless Quality -> Lossless (right; left goes back): Quality
+      // first, as it shimmers less and still keeps up at 30 fps.
+      int mode = !state.frame_gen ? 0 : (state.frame_gen_quality ? 1 : 2);
       const int new_mode = Step(mode, 3, direction);
       if (mode == 0 && new_mode != 0 && !LosslessDllPresent()) {
         state.status = "Copy your own Lossless.dll (Lossless Scaling) next to eboot.bin first.";
@@ -299,7 +300,7 @@ void Change(int row, int direction) {
         v.fps = state.fps_before_frame_gen;
       }
       state.frame_gen = new_mode != 0;
-      state.frame_gen_quality = new_mode == 2;
+      state.frame_gen_quality = new_mode == 1;
       state.values = v;
       ApplyLive(v);
       state.status = Save(v) ? "Saved" : "Couldn't save the settings file";
