@@ -82,6 +82,7 @@ enum Row {
   kRowFps,
   kRowFrameGen,
   kRowFrameGenDetail,
+  kRowAccurateDepth,
   kRowCount
 };
 
@@ -89,6 +90,10 @@ enum Row {
 struct State {
   bool loaded = false;
   int running_scale = 0;  // Index of the scale this run started with.
+  // Exact float24 depth (depth_float24_convert_in_pixel_shader): Fable II's
+  // glowing trail needs it; costs some GPU time. Applies after a restart.
+  bool accurate_depth = false;
+  bool running_accurate_depth = false;
   Values values;
   int selected = kRowPreset;
   std::string status;
@@ -157,6 +162,8 @@ void LoadFromFlags() {
     v.fps = 0;
   }
   state.running_scale = v.scale;
+  state.accurate_depth = FlagBool("depth_float24_convert_in_pixel_shader", false);
+  state.running_accurate_depth = state.accurate_depth;
   state.loaded = true;
 }
 
@@ -216,10 +223,11 @@ bool Save(const Values& v) {
                "REX_VSYNC=%s\n"
                "REX_GUEST_VBLANK_MULTIPLIER=%d\n"
                "REX_FRAME_GENERATION=%s\n"
-               "REX_LSFG_FLOW_SCALE=%s\n",
+               "REX_LSFG_FLOW_SCALE=%s\n"
+               "REX_DEPTH_FLOAT24_CONVERT_IN_PIXEL_SHADER=%s\n",
                scale, scale, kAnisoOptions[v.aniso].value, kAaValues[v.aa],
                v.fps == 2 ? "false" : "true", v.fps == 0 ? 1 : 2, FrameGenModeValue(),
-               state.frame_gen_half_flow ? "0.5" : "1.0");
+               state.frame_gen_half_flow ? "0.5" : "1.0", state.accurate_depth ? "true" : "false");
   const bool write_ok = std::fflush(file) == 0;
   const bool close_ok = std::fclose(file) == 0;
   if (!write_ok || !close_ok || std::rename(temp_path.c_str(), path.c_str()) != 0) {
@@ -311,6 +319,11 @@ void Change(int row, int direction) {
       ApplyLive(v);
       state.status = Save(v) ? "Saved" : "Couldn't save the settings file";
       return;
+    case kRowAccurateDepth:
+      // Saved only: the render target cache reads it at startup.
+      state.accurate_depth = !state.accurate_depth;
+      state.status = Save(v) ? "Saved" : "Couldn't save the settings file";
+      return;
     default:
       return;
   }
@@ -386,7 +399,7 @@ void GraphicsMenuDialog::OnDraw(ImGuiIO& io) {
     const char* labels[kRowCount] = {"Quick preset",     "Internal resolution",
                                      "Texture filtering", "Anti-aliasing",
                                      "Frame rate cap",   "Frame generation",
-                                     "Frame gen detail"};
+                                     "Frame gen detail", "Accurate depth"};
     const char* values[kRowCount] = {
         preset >= 0 ? kPresets[preset].label : "Custom",
         kScaleOptions[v.scale].label,
@@ -397,6 +410,7 @@ void GraphicsMenuDialog::OnDraw(ImGuiIO& io) {
         : state.frame_gen_quality ? "Lossless Quality (30 -> 60)"
                                   : "Lossless (30 -> 60)",
         state.frame_gen_half_flow ? "Half (faster)" : "Full",
+        state.accurate_depth ? "On (glowing trail)" : "Off (faster)",
     };
     const ImVec4 selected_color(1.0f, 0.82f, 0.3f, 1.0f);
     const ImVec4 dim_color(0.7f, 0.7f, 0.7f, 1.0f);
@@ -423,6 +437,9 @@ void GraphicsMenuDialog::OnDraw(ImGuiIO& io) {
     ImGui::Spacing();
     if (v.scale != state.running_scale) {
       ImGui::TextColored(selected_color, "Restart the game to change the resolution.");
+    }
+    if (state.accurate_depth != state.running_accurate_depth) {
+      ImGui::TextColored(selected_color, "Restart the game to change accurate depth.");
     }
     if (v.fps == 2) {
       ImGui::TextColored(dim_color, "Uncapped: the game may run unevenly.");
