@@ -55,6 +55,35 @@ REXCVAR_DEFINE_INT32(
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+// depth_float24_convert_in_pixel_shader is exact but costly: every depth-tested
+// draw writes its depth from the fragment shader (no early Z), per sample with
+// MSAA. These narrow it, to find what a title actually needs (Fable II's
+// breadcrumb trail on the PS5 needs the conversion, but not its full cost).
+REXCVAR_DEFINE_STRING(depth_float24_convert_draws, "all", "GPU/Vulkan",
+                      "With depth_float24_convert_in_pixel_shader: which depth-tested draws "
+                      "convert their depth to float24 in the fragment shader: all, "
+                      "depth_write (draws that write depth) or no_depth_write (draws that only "
+                      "test it, such as blended particles)")
+    .allowed({"all", "depth_write", "no_depth_write"})
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(depth_float24_convert_per_sample, true, "GPU/Vulkan",
+                    "With depth_float24_convert_in_pixel_shader and MSAA: shade per sample so "
+                    "each sample's depth is converted (exact); false converts once per pixel "
+                    "(cheaper; depth at multisampled edges approximate)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+namespace {
+// Whether a draw writing (or not writing) depth converts it to float24 in the
+// fragment shader under depth_float24_convert_draws.
+bool Float24ConvertDraw(bool depth_write) {
+  static const int mode = [] {
+    const std::string& value = REXCVAR_GET(depth_float24_convert_draws);
+    return value == "depth_write" ? 1 : (value == "no_depth_write" ? 2 : 0);
+  }();
+  return mode == 0 || (mode == 1 && depth_write) || (mode == 2 && !depth_write);
+}
+}  // namespace
+
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -1013,7 +1042,8 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
     using DepthStencilMode = SpirvShaderTranslator::Modification::DepthStencilMode;
     if (render_target_cache_.depth_float24_convert_in_pixel_shader() &&
         normalized_depth_control.z_enable &&
-        regs.Get<reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24FS8) {
+        regs.Get<reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24FS8 &&
+        Float24ConvertDraw(normalized_depth_control.z_write_enable != 0)) {
       // For host D32 depth, emulate guest D24FS8 float24 depth behavior.
       modification.pixel.depth_stencil_mode = render_target_cache_.depth_float24_round()
                                                   ? DepthStencilMode::kFloat24Rounding
@@ -1409,7 +1439,7 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
         description_out.pixel_shader_modification);
     using DepthStencilMode = SpirvShaderTranslator::Modification::DepthStencilMode;
     description_out.sample_rate_shading =
-        !pixel_shader->shader().writes_depth() &&
+        REXCVAR_GET(depth_float24_convert_per_sample) && !pixel_shader->shader().writes_depth() &&
         (pixel_shader_modification.pixel.depth_stencil_mode ==
              DepthStencilMode::kFloat24Truncating ||
          pixel_shader_modification.pixel.depth_stencil_mode == DepthStencilMode::kFloat24Rounding);
@@ -3168,7 +3198,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
                (description.depth_compare_op != xenos::CompareFunction::kAlways ||
                 description.depth_write_enable) &&
                description.render_pass_key.depth_format ==
-                   xenos::DepthRenderTargetFormat::kD24FS8) {
+                   xenos::DepthRenderTargetFormat::kD24FS8 &&
+               Float24ConvertDraw(description.depth_write_enable != 0)) {
       shader_stage_fragment.module = render_target_cache_.depth_float24_round()
                                          ? depth_float24_round_fragment_shader_
                                          : depth_float24_truncate_fragment_shader_;
