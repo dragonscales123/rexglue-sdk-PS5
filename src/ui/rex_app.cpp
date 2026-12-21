@@ -48,8 +48,14 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <string_view>
+#include <thread>
+
+#if REX_PLATFORM_PS5
+#include <SDL3/SDL.h>
+#endif
 
 REXCVAR_DEFINE_BOOL(show_debug_overlay, false, "UI",
                     "Open the performance/debug overlay at startup (toggle: F3, or L3 + R3 on a "
@@ -61,6 +67,13 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex {
+
+#if REX_PLATFORM_PS5
+namespace {
+// The app that draws startup errors (see ShowErrorScreen).
+ReXApp* g_error_screen_app = nullptr;
+}  // namespace
+#endif
 
 // --- ReXApp ---
 
@@ -407,6 +420,11 @@ bool ReXApp::SetupPresentation() {
       }
     }
     window_->SetPresenter(presenter);
+#if REX_PLATFORM_PS5
+    error_presenter_ = presenter;
+    g_error_screen_app = this;
+    rex::SetSimpleMessageBoxHandler(&ReXApp::ShowErrorScreenHandler);
+#endif
   } else if (!graphics_system) {
     // Detached mode: the app brings its own renderer and drives its own paint
     // loop. ReXApp owns the returned drawer via immediate_drawer_.
@@ -420,6 +438,107 @@ bool ReXApp::SetupPresentation() {
 
   return true;
 }
+
+#if REX_PLATFORM_PS5
+namespace {
+
+// A startup error, drawn on screen: the PS5 has no desktop dialog, and a
+// notification is gone before it can be read.
+class ErrorScreenDialog final : public ui::ImGuiDialog {
+ public:
+  ErrorScreenDialog(ui::ImGuiDrawer* drawer, std::string message)
+      : ui::ImGuiDialog(drawer), message_(std::move(message)) {}
+  void Dismiss() { Close(); }
+
+ protected:
+  void OnDraw(ImGuiIO& io) override {
+    const float tv_scale = std::max(1.0f, io.DisplaySize.y / 720.0f);
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(760 * tv_scale, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.95f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16 * tv_scale, 14 * tv_scale));
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove |
+                                   ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoNav;
+    if (ImGui::Begin("Can't start##error_screen", nullptr, flags)) {
+      ImGui::SetWindowFontScale(tv_scale);
+      ImGui::PushTextWrapPos(0.0f);
+      ImGui::TextUnformatted(message_.c_str());
+      ImGui::PopTextWrapPos();
+      ImGui::Spacing();
+      ImGui::Separator();
+      ImGui::Spacing();
+      ImGui::TextDisabled("Press Cross or Circle to close.");
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
+  }
+
+ private:
+  std::string message_;
+};
+
+}  // namespace
+
+bool ReXApp::ShowErrorScreenHandler(SimpleMessageBoxType type, std::string_view message) {
+  if (type != SimpleMessageBoxType::Error || !g_error_screen_app) {
+    return false;
+  }
+  return g_error_screen_app->ShowErrorScreen(message);
+}
+
+bool ReXApp::ShowErrorScreen(std::string_view message) {
+  // Drawing needs the UI thread (startup errors come from it) and the
+  // presenter; otherwise the notification is all the player gets.
+  if (!app_context().IsInUIThread() || !imgui_drawer_ || !error_presenter_ || !window_) {
+    return false;
+  }
+  auto* input = runtime_ ? static_cast<rex::input::InputSystem*>(runtime_->input_system())
+                         : nullptr;
+  auto* dialog = new ErrorScreenDialog(imgui_drawer_.get(), std::string(message));
+
+  constexpr uint16_t kCloseButtons = 0x1000 | 0x2000;  // A / B: Cross / Circle.
+  auto close_pressed = [input]() {
+    if (!input) {
+      return false;
+    }
+    uint16_t buttons = 0;
+    for (uint32_t user = 0; user < 4; ++user) {
+      rex::input::X_INPUT_STATE state = {};
+      if (input->GetStateForUI(user, &state) == X_ERROR_SUCCESS) {
+        buttons |= uint16_t(state.gamepad.buttons);
+      }
+    }
+    return (buttons & kCloseButtons) != 0;
+  };
+
+  // A button already held (from the launch) has to be let go first, and the
+  // screen stays at least a second so a stray press doesn't skip it. Without a
+  // controller it closes itself after 10 minutes.
+  const auto start = std::chrono::steady_clock::now();
+  bool released = false;
+  while (true) {
+    SDL_PumpEvents();
+    error_presenter_->PaintFromUIThread(true);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const bool pressed = close_pressed();
+    if (!pressed) {
+      released = true;
+    } else if (released && elapsed > std::chrono::seconds(1)) {
+      break;
+    }
+    if (elapsed > std::chrono::minutes(10)) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+  }
+  dialog->Dismiss();
+  // One more paint so the dialog closes (and deletes itself).
+  error_presenter_->PaintFromUIThread(true);
+  return true;
+}
+#endif  // REX_PLATFORM_PS5
 
 void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDrawer* drawer) {
   imgui_drawer_ = std::make_unique<rex::ui::ImGuiDrawer>(

@@ -16,6 +16,10 @@
 
 namespace rex {
 
+void SetSimpleMessageBoxHandler(SimpleMessageBoxHandler handler) {
+  (void)handler;  // Windows has a native message box.
+}
+
 void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
   UINT flags = MB_OK | MB_TOPMOST | MB_SETFOREGROUND;
   const wchar_t* title = L"ReXGlue";

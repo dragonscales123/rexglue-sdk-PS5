@@ -22,7 +22,9 @@
 
 #include <rex/image_info.h>
 #include <rex/logging/types.h>
+#include <rex/platform.h>
 #include <rex/runtime.h>
+#include <rex/system.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/imgui_drawer.h>
 #include <rex/ui/immediate_drawer.h>
@@ -309,6 +311,12 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   std::atomic<bool> shutting_down_{false};
   std::unique_ptr<ui::ImmediateDrawer> immediate_drawer_;
   std::unique_ptr<ui::ImGuiDrawer> imgui_drawer_;
+#if REX_PLATFORM_PS5
+  // Startup errors on the PS5: drawn on screen until the player closes them.
+  static bool ShowErrorScreenHandler(SimpleMessageBoxType type, std::string_view message);
+  bool ShowErrorScreen(std::string_view message);
+  ui::Presenter* error_presenter_ = nullptr;
+#endif
 
   // Built-in overlays
   std::shared_ptr<LogCaptureSink> log_sink_;

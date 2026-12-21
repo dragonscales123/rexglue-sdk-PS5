@@ -37,4 +37,11 @@ enum class SimpleMessageBoxType {
 // This is expected to block the caller until the message box is closed.
 void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message);
 
+// Lets the app show message boxes its own way (the PS5 has no desktop dialog:
+// the app draws an error screen). Returns true if it showed the message and
+// the player dismissed it. Called on the thread that called
+// ShowSimpleMessageBox; the handler decides whether it can show it there.
+using SimpleMessageBoxHandler = bool (*)(SimpleMessageBoxType type, std::string_view message);
+void SetSimpleMessageBoxHandler(SimpleMessageBoxHandler handler);
+
 }  // namespace rex

@@ -48,6 +48,14 @@ void SendPs5Notification(std::string_view message) {
 
 namespace rex {
 
+namespace {
+SimpleMessageBoxHandler g_message_box_handler = nullptr;
+}  // namespace
+
+void SetSimpleMessageBoxHandler(SimpleMessageBoxHandler handler) {
+  g_message_box_handler = handler;
+}
+
 // TODO(tomc): add linux support for showing a native message box
 void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
   const char* level = "INFO";
@@ -65,9 +73,16 @@ void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
   std::fprintf(stderr, "[%s] %.*s\n", level, static_cast<int>(message.size()), message.data());
   std::fflush(stderr);
 #if REX_PLATFORM_PS5
-  // No desktop to show a dialog on: put it on the TV as a notification. Errors
-  // are usually followed by an exit, so give the request a moment to land.
+  // No desktop to show a dialog on: put it on the TV as a notification (shows
+  // even if the app can't draw yet), then let the app show it on screen until
+  // the player closes it.
   SendPs5Notification(message);
+#endif
+  if (g_message_box_handler && g_message_box_handler(type, message)) {
+    return;
+  }
+#if REX_PLATFORM_PS5
+  // Errors are usually followed by an exit: give the notification a moment.
   if (type == SimpleMessageBoxType::Error) {
     usleep(500 * 1000);
   }
