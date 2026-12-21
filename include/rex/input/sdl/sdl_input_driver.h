@@ -12,6 +12,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -70,7 +71,20 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
     // Buttons held when the settings menu let go of the pad: hidden from the
     // game until released, so the button that closed the menu doesn't act.
     uint16_t menu_suppressed_buttons;
+    // Back and Start are also the menu combo: each is held back from the game
+    // briefly after it goes down, in case the other follows (then neither
+    // reaches the game). A tap shorter than that is replayed afterwards.
+    uint16_t combo_pending = 0;
+    std::chrono::steady_clock::time_point combo_pending_since{};
+    uint16_t combo_replay = 0;
+    std::chrono::steady_clock::time_point combo_replay_until{};
+    // The buttons the game last saw, to count a change it should notice.
+    uint16_t last_visible_buttons = 0;
   };
+
+  // The buttons the game sees now: held, minus the menu's and a pending
+  // combo half, plus a replayed tap.
+  static uint16_t VisibleButtons(ControllerState& controller);
 
   // WindowListener
   void OnClosing(rex::ui::UIEvent& e) override;

@@ -357,6 +357,13 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   if (!is_active && rex::input::IsMenuInputCaptured()) {
     controller->menu_suppressed_buttons = controller->state.gamepad.buttons;
   }
+  // A held-back or replayed button changes what the game sees without an
+  // event: count it as a change so the packet number moves.
+  const uint16_t visible = is_active ? VisibleButtons(*controller) : uint16_t(0);
+  if (visible != controller->last_visible_buttons) {
+    controller->last_visible_buttons = visible;
+    controller->state_changed = true;
+  }
   if ((is_active != controller->is_active) || (is_active && controller->state_changed)) {
     controller->state.packet_number++;
     controller->is_active = is_active;
@@ -368,10 +375,33 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     // pressed buttons aren't lost and will be visible again.
     std::memset(&out_state->gamepad, 0, sizeof(out_state->gamepad));
   } else {
-    out_state->gamepad.buttons =
-        uint16_t(uint16_t(out_state->gamepad.buttons) & ~controller->menu_suppressed_buttons);
+    out_state->gamepad.buttons = visible;
   }
   return X_ERROR_SUCCESS;
+}
+
+namespace {
+constexpr uint16_t kMenuComboButtons = X_INPUT_GAMEPAD_BACK | X_INPUT_GAMEPAD_START;
+// How long Back or Start waits for the other half of the menu combo.
+constexpr auto kComboWindow = std::chrono::milliseconds(150);
+// How long a tap that ended inside the window is shown to the game.
+constexpr auto kComboReplay = std::chrono::milliseconds(100);
+}  // namespace
+
+uint16_t SDLInputDriver::VisibleButtons(ControllerState& c) {
+  const auto now = std::chrono::steady_clock::now();
+  if (c.combo_pending && now - c.combo_pending_since >= kComboWindow) {
+    c.combo_pending = 0;  // No combo: the game gets the button.
+  }
+  uint16_t buttons = uint16_t(uint16_t(c.state.gamepad.buttons) & ~c.combo_pending);
+  if (c.combo_replay) {
+    if (now < c.combo_replay_until) {
+      buttons |= c.combo_replay;
+    } else {
+      c.combo_replay = 0;
+    }
+  }
+  return uint16_t(buttons & ~c.menu_suppressed_buttons);
 }
 
 X_RESULT SDLInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) {
@@ -465,8 +495,7 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
   // "unpressed". The algorithm will automatically send UP events when
   // 'is_active()' goes low and DOWN events when it goes high again.
   const uint64_t curr_butts =
-      is_active ? (static_cast<uint64_t>(static_cast<uint16_t>(
-                       controller->state.gamepad.buttons & ~controller->menu_suppressed_buttons)) |
+      is_active ? (static_cast<uint64_t>(VisibleButtons(*controller)) |
                    AnalogToKeyfield(controller->state.gamepad))
                 : uint64_t(0);
   KeystrokeState& last = controller->keystroke;
@@ -802,6 +831,24 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
                           (controller.state.gamepad.buttons & kMenuCombo) != kMenuCombo;
   if (event.gbutton.down && rex::input::IsMenuInputCaptured() && !menu_combo) {
     DispatchMenuNav(xbutton);
+  }
+  if (xbutton & kMenuCombo) {
+    const auto now = std::chrono::steady_clock::now();
+    if (menu_combo) {
+      // Neither half reaches the game, now or while it's held.
+      controller.combo_pending = 0;
+      controller.combo_replay = 0;
+      controller.menu_suppressed_buttons |= kMenuCombo;
+    } else if (event.gbutton.down) {
+      // Hold it back until the other half can't be on its way.
+      controller.combo_pending |= xbutton;
+      controller.combo_pending_since = now;
+    } else if (controller.combo_pending & xbutton) {
+      // Let go inside the window: show the game the tap now.
+      controller.combo_pending &= ~xbutton;
+      controller.combo_replay |= xbutton;
+      controller.combo_replay_until = now + kComboReplay;
+    }
   }
   if (menu_combo) {
     FireMenuButton();
