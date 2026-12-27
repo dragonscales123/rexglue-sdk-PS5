@@ -387,6 +387,7 @@ void CommandProcessor::WorkerThreadMain() {
           const int wait_time_ms = 5;
           rex::thread::Wait(write_ptr_index_event_.get(), true,
                             std::chrono::milliseconds(wait_time_ms));
+          OnWaitTick();
         }
 
         rex::thread::MaybeYield();
@@ -1904,12 +1905,18 @@ void CommandProcessor::RunWithParseThread() {
       _mm_pause();
     }
     if (!available) {
+      // The guest may be waiting for something only the host produces
+      // asynchronously (occlusion query results) before it sends more.
+      OnWaitTick();
       std::unique_lock<std::mutex> lock(parse_mutex_);
       parse_consumer_sleeping_.store(true, std::memory_order_seq_cst);
       while (worker_running_ && pending_fns_.empty() &&
              parse_head_.load(std::memory_order_seq_cst) ==
                  parse_tail_.load(std::memory_order_relaxed)) {
         parse_consumer_cv_.wait_for(lock, std::chrono::milliseconds(5));
+        lock.unlock();
+        OnWaitTick();
+        lock.lock();
       }
       parse_consumer_sleeping_.store(false, std::memory_order_relaxed);
     }

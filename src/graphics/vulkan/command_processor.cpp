@@ -7121,8 +7121,14 @@ void VulkanCommandProcessor::DeliverCompletedOcclusionQueries() {
 void VulkanCommandProcessor::OnWaitTick() {
   // (From upstream.) The guest may poll for query results while no commands
   // arrive.
-  if (occlusion_queries_pending_.empty()) {
+  if (occlusion_queries_pending_.empty() || device_lost_) {
     return;
+  }
+  // A query still in the open submission never completes while the guest
+  // waits for its result and sends nothing more: submit it.
+  if (submission_open_ && occlusion_queries_pending_.back().submission >= GetCurrentSubmission()) {
+    DrainEncodeQueue(DrainSource::kOcclusionQuery);
+    EndSubmission(false);
   }
   CheckSubmissionFenceAndDeviceLoss(0);
   DeliverCompletedOcclusionQueries();
