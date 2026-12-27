@@ -1240,6 +1240,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   // Guest draws recorded into the main command buffer, to tell whether a
   // render pass that ends mid-query had drawn anything.
   uint64_t occlusion_draws_recorded_ = 0;
+  // Queries are reset on the host and read as soon as they've run.
+  bool occlusion_query_host_reset_ = false;
   struct OcclusionStats {
     std::chrono::steady_clock::time_point since{};
     uint64_t begun = 0;

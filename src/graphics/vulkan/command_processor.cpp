@@ -65,6 +65,9 @@
 // Legacy backend compatibility aliases for shared readback controls.
 REXCVAR_DEFINE_BOOL(occlusion_query_precise, true, "GPU",
                     "Ask Vulkan for exact occlusion query sample counts (precise queries)");
+REXCVAR_DEFINE_BOOL(occlusion_query_host_reset, true, "GPU",
+                    "Reset occlusion queries on the host (Vulkan 1.2) and hand the guest each "
+                    "result as soon as its query has run, instead of after its submission");
 REXCVAR_DEFINE_BOOL(log_occlusion_queries, true, "GPU",
                     "Log occlusion query statistics every 5 seconds");
 REXCVAR_DEFINE_BOOL(vulkan_encode_resolves, true, "GPU/Vulkan",
@@ -6976,6 +6979,20 @@ bool VulkanCommandProcessor::InitializeOcclusionQueryResources() {
     return false;
   }
 
+  occlusion_query_host_reset_ =
+      REXCVAR_GET(occlusion_query_host_reset) && vulkan_device->properties().hostQueryReset &&
+      dfn.vkResetQueryPool != nullptr;
+  if (occlusion_query_host_reset_) {
+    // Queries start unavailable, so results can be read as soon as each one
+    // has run, without waiting for its submission's fence.
+    dfn.vkResetQueryPool(device, occlusion_query_pool_, 0, kMaxOcclusionQueries);
+  }
+  REXGPU_INFO("VulkanCommandProcessor: occlusion queries {} (precise {})",
+              occlusion_query_host_reset_ ? "read as they complete (host reset)"
+                                          : "read per submission",
+              REXCVAR_GET(occlusion_query_precise) &&
+                  vulkan_device->properties().occlusionQueryPrecise);
+
   occlusion_query_resources_available_ = true;
   return true;
 }
@@ -7011,11 +7028,16 @@ void VulkanCommandProcessor::ShutdownOcclusionQueryResources() {
 bool VulkanCommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out,
                                                        bool may_reset) {
   const uint64_t submission = GetCurrentSubmission();
-  if (occlusion_query_block_ == UINT32_MAX || occlusion_query_block_submission_ != submission ||
+  // With host resets a block isn't tied to a submission: it's filled across
+  // submissions and only reused once its last query has run (8 blocks of
+  // 2048 last seconds).
+  if (occlusion_query_block_ == UINT32_MAX ||
+      (!occlusion_query_host_reset_ && occlusion_query_block_submission_ != submission) ||
       occlusion_query_block_used_ >= kOcclusionQueryBlockSize) {
     // A new block is needed. It's reset with a command, which can't be in a
-    // render pass, so only when the caller allows ending the render pass.
-    if (!may_reset) {
+    // render pass, so only when the caller allows ending the render pass -
+    // or on the host, which needs neither.
+    if (!may_reset && !occlusion_query_host_reset_) {
       return false;
     }
     uint32_t block = occlusion_query_block_next_;
@@ -7029,12 +7051,21 @@ bool VulkanCommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out
       }
     }
     DeliverCompletedOcclusionQueries();
-    if (!submission_open_ && !BeginSubmission(true)) {
-      return false;
+    if (occlusion_query_host_reset_) {
+      // The block's earlier queries have all run (its last submission has
+      // completed) and been delivered: reset it now, on the host.
+      const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
+      vulkan_device->functions().vkResetQueryPool(vulkan_device->device(), occlusion_query_pool_,
+                                                  block * kOcclusionQueryBlockSize,
+                                                  kOcclusionQueryBlockSize);
+    } else {
+      if (!submission_open_ && !BeginSubmission(true)) {
+        return false;
+      }
+      EndRenderPass();
+      deferred_command_buffer_.CmdVkResetQueryPool(
+          occlusion_query_pool_, block * kOcclusionQueryBlockSize, kOcclusionQueryBlockSize);
     }
-    EndRenderPass();
-    deferred_command_buffer_.CmdVkResetQueryPool(
-        occlusion_query_pool_, block * kOcclusionQueryBlockSize, kOcclusionQueryBlockSize);
     occlusion_query_block_ = block;
     occlusion_query_block_submission_ = GetCurrentSubmission();
     occlusion_query_block_used_ = 0;
@@ -7042,6 +7073,7 @@ bool VulkanCommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out
     occlusion_query_block_next_ = (block + 1) % kOcclusionQueryBlocks;
   }
   host_index_out = occlusion_query_block_ * kOcclusionQueryBlockSize + occlusion_query_block_used_++;
+  occlusion_query_block_last_submission_[occlusion_query_block_] = submission;
   return true;
 }
 
@@ -7053,7 +7085,8 @@ void VulkanCommandProcessor::OcclusionQueryRenderPassBegun() {
   }
   // The index may be from the block of an earlier submission, whose reset
   // this submission doesn't order after: take a new one in that case.
-  if (occlusion_query_block_submission_ != GetCurrentSubmission() &&
+  if (!occlusion_query_host_reset_ &&
+      occlusion_query_block_submission_ != GetCurrentSubmission() &&
       !AcquireOcclusionQueryIndex(active_occlusion_query_.host_index, false)) {
     active_occlusion_query_.state = OcclusionQueryState::kUnmeasurable;
     return;
@@ -7091,14 +7124,36 @@ void VulkanCommandProcessor::DeliverCompletedOcclusionQueries() {
   const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
-  while (!occlusion_queries_pending_.empty() &&
-         occlusion_queries_pending_.front().submission <= submission_completed_) {
+  while (!occlusion_queries_pending_.empty()) {
     const PendingOcclusionQuery& query = occlusion_queries_pending_.front();
     uint64_t samples = 0;
-    VkResult result =
-        dfn.vkGetQueryPoolResults(device, occlusion_query_pool_, query.host_index, 1,
-                                  sizeof(samples), &samples, sizeof(samples),
-                                  VK_QUERY_RESULT_64_BIT);
+    VkResult result;
+    if (occlusion_query_host_reset_) {
+      // Read as soon as the query has run (the host reset makes an unrun
+      // query unavailable rather than holding an older result).
+      uint64_t data[2] = {};
+      result = dfn.vkGetQueryPoolResults(device, occlusion_query_pool_, query.host_index, 1,
+                                         sizeof(data), data, sizeof(data),
+                                         VK_QUERY_RESULT_64_BIT |
+                                             VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+      if (!data[1]) {
+        if (query.submission > submission_completed_) {
+          break;  // Not run yet.
+        }
+        // Completed but unavailable: not expected.
+        result = VK_ERROR_UNKNOWN;
+      } else {
+        samples = data[0];
+        result = VK_SUCCESS;
+      }
+    } else {
+      if (query.submission > submission_completed_) {
+        break;
+      }
+      result = dfn.vkGetQueryPoolResults(device, occlusion_query_pool_, query.host_index, 1,
+                                         sizeof(samples), &samples, sizeof(samples),
+                                         VK_QUERY_RESULT_64_BIT);
+    }
     if (result != VK_SUCCESS) {
       // Not expected after the fence: report visible rather than hide things.
       samples = uint64_t(std::max(REXCVAR_GET(query_occlusion_fake_sample_count), int32_t(1)));

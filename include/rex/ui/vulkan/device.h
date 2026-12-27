@@ -125,6 +125,10 @@ class VulkanDevice {
 
     bool scalarBlockLayout = false;
 
+    // VK_EXT_host_query_reset (#262, promoted to 1.2)
+
+    bool hostQueryReset = false;
+
     // VK_KHR_portability_subset (#164)
 
     bool constantAlphaColorBlendFactors = false;
@@ -218,6 +222,8 @@ class VulkanDevice {
 #include <rex/ui/vulkan/functions/device_1_1_khr_get_memory_requirements2.inc>
     // VK_KHR_bind_memory2 (#158, promoted to 1.1)
 #include <rex/ui/vulkan/functions/device_1_1_khr_bind_memory2.inc>
+    // VK_EXT_host_query_reset (#262, promoted to 1.2)
+#include <rex/ui/vulkan/functions/device_1_2_ext_host_query_reset.inc>
     // VK_KHR_maintenance4 (#414, promoted to 1.3)
 #include <rex/ui/vulkan/functions/device_1_3_khr_maintenance4.inc>
     // VK_KHR_dynamic_rendering (#55, promoted to 1.3)
