@@ -252,11 +252,8 @@ class SharedMemory {
   // Contents of each hot page as of its last upload, so unchanged hot pages
   // are not uploaded again (an upload in the middle of a submission ends the
   // render pass).
-  // The page is described by a 64-bit hash of each of its 64 lines rather
-  // than a copy: a check reads guest memory once instead of twice, and the
-  // shadows stay small enough to remain in the cache.
   struct HotPageShadow {
-    uint64_t line_hashes[64];
+    std::unique_ptr<uint8_t[]> data;
     // The 1/64 parts of the page (bit i = bytes [i, i + 1) * page size / 64)
     // found equal to guest memory (or snapshotted) during check epoch
     // verified_epoch, so requests in the same epoch skip comparing them again

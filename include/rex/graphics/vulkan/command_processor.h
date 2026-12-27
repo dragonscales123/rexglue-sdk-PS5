@@ -1057,14 +1057,16 @@ class VulkanCommandProcessor : public CommandProcessor {
     size_t image_info_texture_offsets[2] = {};
     size_t image_info_sampler_offsets[2] = {};
   };
-  // 128: 256 measured no better at Bowerstone (41.3 vs 41.8 fps; the ring
+  // 512 (was 128): the encoding now idles a quarter of the time while the
+  // preparation still waits for a full ring ~60,000 times/s - bursts, not
+  // throughput. (Earlier, at 41 fps, 256 measured no better: the ring
   // still filled ~9,000 times/s, and a packet is 624 bytes - more cache).
   // Prepared draws waiting for encoding: a single-producer (preparation),
   // single-consumer (encoding) ring of reused packets. Slots
   // [encode_ring_tail_, encode_ring_head_) are prepared and waiting; the
   // encoding advances the tail after finishing a packet, so tail == head means
   // the encoding is idle.
-  static constexpr uint64_t kEncodeRingSize = 128;
+  static constexpr uint64_t kEncodeRingSize = 512;
   std::unique_ptr<EncodeDrawPacket[]> encode_ring_;
   // Head (written by the preparation) and tail (written by the encoding) on
   // cache lines of their own, away from the fields either thread writes for
