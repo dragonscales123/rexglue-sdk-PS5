@@ -63,6 +63,19 @@ REXCVAR_DEFINE_BOOL(shared_memory_hot_page_epoch_on_gpu_signals, false, "GPU",
                     "With shared_memory_hot_page_check_epochs, also start a new check epoch at "
                     "every GPU fence or memory write (stricter, far less effective).");
 
+namespace {
+// A hot-page line (page size / 64, 256 bytes with 16 KiB pages) hashed as
+// halves of at most 128 bytes: XXH3 takes its short-input path for them, far
+// cheaper than the long-input path a whole 256-byte line would take.
+inline uint64_t HashHotPageLine(const uint8_t* data, size_t size) {
+  if (size <= 128) {
+    return XXH3_64bits(data, size);
+  }
+  const size_t half = size >> 1;
+  return XXH3_64bits_withSeed(data + half, size - half, XXH3_64bits(data, half));
+}
+}  // namespace
+
 namespace rex::graphics {
 
 SharedMemory::SharedMemory(memory::Memory& memory) : memory_(memory) {
@@ -445,7 +458,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
             const uint8_t* guest_page = memory().TranslatePhysical(page << page_size_log2_);
             const size_t line_bytes = page_bytes >> 6;
             for (uint32_t line = 0; line < 64; ++line) {
-              shadow.line_hashes[line] = XXH3_64bits(guest_page + line * line_bytes, line_bytes);
+              shadow.line_hashes[line] = HashHotPageLine(guest_page + line * line_bytes, line_bytes);
             }
             hot_shadow_stale_[page >> 6] &= ~(uint64_t(1) << (page & 63));
             // The whole page equals guest memory as of now.
@@ -650,7 +663,7 @@ void SharedMemory::FilterUnchangedHotPages(
               const uint32_t line = uint32_t(std::countr_zero(needed));
               needed &= needed - 1;
               compared_bytes += line_bytes;
-              if (XXH3_64bits(guest + (line << line_shift), line_bytes) !=
+              if (HashHotPageLine(guest + (line << line_shift), line_bytes) !=
                   shadow.line_hashes[line]) {
                 unchanged = false;
                 break;
