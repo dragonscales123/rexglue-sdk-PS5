@@ -481,9 +481,13 @@ class VulkanCommandProcessor : public CommandProcessor {
   void DestroyScratchBuffer();
   bool InitializeOcclusionQueryResources();
   void ShutdownOcclusionQueryResources();
-  bool BeginGuestOcclusionQuery(uint32_t sample_count_address);
-  bool EndGuestOcclusionQuery(uint32_t sample_count_address);
-  bool AcquireOcclusionQueryIndex(uint32_t& host_index_out);
+  bool AcquireOcclusionQueryIndex(uint32_t& host_index_out, bool may_reset);
+  // Guest occlusion queries are measured inside render passes: these keep a
+  // query across the render pass boundaries.
+  void OcclusionQueryRenderPassBegun();
+  void OcclusionQueryRenderPassEnding();
+  // Writes the results of queries whose submission has completed to the guest.
+  void DeliverCompletedOcclusionQueries();
   void DisableHostOcclusionQueries();
   uint64_t NormalizeOcclusionSamples(uint64_t samples) const;
   void WriteGuestOcclusionResult(uint32_t sample_count_address, uint64_t samples);
@@ -1189,20 +1193,50 @@ class VulkanCommandProcessor : public CommandProcessor {
   uint64_t scratch_buffer_last_usage_submission_ = 0;
   bool scratch_buffer_used_ = false;
 
-  static constexpr uint32_t kMaxOcclusionQueries = 8192;
+  // Queries come from 8 blocks of 2048, one block per submission (from
+  // upstream: a block is reset with a command outside a render pass).
+  static constexpr uint32_t kOcclusionQueryBlockSize = 2048;
+  static constexpr uint32_t kOcclusionQueryBlocks = 8;
+  static constexpr uint32_t kMaxOcclusionQueries = kOcclusionQueryBlockSize * kOcclusionQueryBlocks;
   VkQueryPool occlusion_query_pool_ = VK_NULL_HANDLE;
   VkBuffer occlusion_query_readback_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory occlusion_query_readback_memory_ = VK_NULL_HANDLE;
   uint32_t occlusion_query_readback_memory_type_ = UINT32_MAX;
   VkDeviceSize occlusion_query_readback_memory_size_ = 0;
   uint8_t* occlusion_query_readback_mapping_ = nullptr;
-  uint32_t occlusion_query_cursor_ = 0;
   bool occlusion_query_resources_available_ = false;
+  enum class OcclusionQueryState : uint8_t {
+    // Begun by the guest outside a render pass: the host query begins with the
+    // next render pass.
+    kWaitingForRenderPass,
+    kInRenderPass,
+    // Can't be measured (a render pass ended after drawing, no free query):
+    // reported as visible.
+    kUnmeasurable,
+  };
+  // Touched by the command thread at the guest's begin/end (after draining
+  // the encode queue) and by whichever thread records render passes between
+  // them (the encode thread); never by the preparation thread.
   struct ActiveOcclusionQuery {
-    uint32_t sample_count_address = 0;
     uint32_t host_index = UINT32_MAX;
+    uint64_t draws_at_begin = 0;
+    OcclusionQueryState state = OcclusionQueryState::kUnmeasurable;
     bool valid = false;
   } active_occlusion_query_;
+  struct PendingOcclusionQuery {
+    uint32_t end_address;
+    uint32_t host_index;
+    uint64_t submission;
+  };
+  std::deque<PendingOcclusionQuery> occlusion_queries_pending_;
+  uint32_t occlusion_query_block_ = UINT32_MAX;
+  uint64_t occlusion_query_block_submission_ = 0;
+  uint32_t occlusion_query_block_used_ = 0;
+  uint32_t occlusion_query_block_next_ = 0;
+  uint64_t occlusion_query_block_last_submission_[kOcclusionQueryBlocks] = {};
+  // Guest draws recorded into the main command buffer, to tell whether a
+  // render pass that ends mid-query had drawn anything.
+  uint64_t occlusion_draws_recorded_ = 0;
   struct VertexBufferState {
     uint32_t address = UINT32_MAX;
     uint32_t size = UINT32_MAX;
