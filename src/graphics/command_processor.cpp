@@ -1234,6 +1234,27 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         static uint64_t diag_waits = 0;
         static uint64_t diag_sleep_ms = 0;
         static uint64_t diag_slept_us = 0;
+        // What is waited for: the busiest poll addresses this second.
+        struct DiagWaitSite {
+          uint32_t addr, ref, mask, info, count;
+          uint64_t slept_us;
+        };
+        static DiagWaitSite diag_sites[6] = {};
+        DiagWaitSite* diag_site = nullptr;
+        for (DiagWaitSite& site : diag_sites) {
+          if (site.count && site.addr == poll_reg_addr && site.info == wait_info) {
+            diag_site = &site;
+            break;
+          }
+          if (!site.count) {
+            site = {poll_reg_addr, ref, mask, wait_info, 0, 0};
+            diag_site = &site;
+            break;
+          }
+        }
+        if (diag_site) {
+          ++diag_site->count;
+        }
         static auto diag_last_log =
             std::chrono::steady_clock::now();
         diag_waits++;
@@ -1253,6 +1274,15 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
                   static_cast<double>(elapsed_ms),
               diag_sleep_ms, static_cast<double>(diag_slept_us) / 1000.0,
               REXCVAR_GET(vsync) ? 1 : 0);
+          for (DiagWaitSite& site : diag_sites) {
+            if (site.count) {
+              REXGPU_INFO("WAIT_REG_MEM   {} 0x{:08X} op {} ref 0x{:X} mask 0x{:X}: {} waits, "
+                          "slept {:.1f} ms",
+                          (site.info & 0x10) ? "mem" : "reg", site.addr, site.info & 7, site.ref,
+                          site.mask, site.count, double(site.slept_us) / 1000.0);
+            }
+            site = {};
+          }
           diag_waits = 0;
           diag_sleep_ms = 0;
           diag_slept_us = 0;
@@ -1279,9 +1309,14 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
               rex::thread::SyncMemory();
             } while (!check() && std::chrono::steady_clock::now() < deadline);
           }
-          diag_slept_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-                                        std::chrono::steady_clock::now() - sleep_start)
-                                        .count());
+          const uint64_t slept_us =
+              uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - sleep_start)
+                           .count());
+          diag_slept_us += slept_us;
+          if (diag_site) {
+            diag_site->slept_us += slept_us;
+          }
         }
         rex::thread::SyncMemory();
         ReturnFromWait();
