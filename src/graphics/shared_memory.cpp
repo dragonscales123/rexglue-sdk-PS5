@@ -24,6 +24,7 @@
 #include <rex/math.h>
 #include <rex/cvar.h>
 #include <rex/platform.h>
+#include <rex/hash.h>
 #if REX_PLATFORM_PS5
 #include "../core/ps5_profiler.h"
 #endif
@@ -441,11 +442,11 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
             snap &= ~(uint64_t(1) << snap_bit);
             uint32_t page = (i << 6) + snap_bit;
             auto& shadow = hot_page_shadows_[page];
-            if (!shadow.data) {
-              shadow.data = std::make_unique<uint8_t[]>(page_bytes);
+            const uint8_t* guest_page = memory().TranslatePhysical(page << page_size_log2_);
+            const size_t line_bytes = page_bytes >> 6;
+            for (uint32_t line = 0; line < 64; ++line) {
+              shadow.line_hashes[line] = XXH3_64bits(guest_page + line * line_bytes, line_bytes);
             }
-            std::memcpy(shadow.data.get(), memory().TranslatePhysical(page << page_size_log2_),
-                        page_bytes);
             hot_shadow_stale_[page >> 6] &= ~(uint64_t(1) << (page & 63));
             // The whole page equals guest memory as of now.
             shadow.verified_epoch = hot_check_epoch_.load(std::memory_order_relaxed);
@@ -587,6 +588,7 @@ void SharedMemory::FilterUnchangedHotPages(
   const uint32_t page_bytes = uint32_t(1) << page_size_log2_;
   // A page is checked in 64 lines.
   const uint32_t line_shift = page_size_log2_ - 6;
+  const uint32_t line_bytes = uint32_t(1) << line_shift;
   const bool use_epochs = REXCVAR_GET(shared_memory_hot_page_check_epochs);
   const uint32_t epoch = hot_check_epoch_.load(std::memory_order_relaxed);
   uint64_t compared_bytes = 0;
@@ -633,64 +635,27 @@ void SharedMemory::FilterUnchangedHotPages(
             if (start >= end) {
               continue;
             }
-            // Lines entirely within the request are compared whole and marked
-            // as verified; the partial lines at the ends, only the requested
-            // bytes (unless the whole line is verified already), so bytes the
-            // request doesn't use never cause an upload.
-            const uint32_t line_bytes = uint32_t(1) << line_shift;
-            auto compare = [&](uint32_t offset, uint32_t length) {
-              compared_bytes += length;
-              return rex::memory::BytesEqual(shadow.data.get() + offset, guest + offset, length);
-            };
-            const uint32_t full_first = (start + line_bytes - 1) >> line_shift;
-            const uint32_t full_end = end >> line_shift;  // exclusive
-            if (full_first >= full_end) {
-              // Within one or two lines, no line whole.
-              const uint32_t line_a = start >> line_shift, line_b = (end - 1) >> line_shift;
-              const uint64_t lines = (uint64_t(1) << line_a) | (uint64_t(1) << line_b);
-              if ((shadow.verified_lines & lines) == lines) {
-                skipped_bytes += end - start;
-              } else {
-                unchanged = compare(start, end - start);
-              }
-              continue;
-            }
-            const uint32_t head_end = full_first << line_shift;
-            const uint32_t tail_start = full_end << line_shift;
-            if (start < head_end) {
-              if ((shadow.verified_lines >> (start >> line_shift)) & 1) {
-                skipped_bytes += head_end - start;
-              } else if (!compare(start, head_end - start)) {
-                unchanged = false;
-                continue;
-              }
-            }
-            if (tail_start < end) {
-              if ((shadow.verified_lines >> full_end) & 1) {
-                skipped_bytes += end - tail_start;
-              } else if (!compare(tail_start, end - tail_start)) {
-                unchanged = false;
-                continue;
-              }
-            }
+            // Every line the request touches is checked whole by its hash
+            // (once per epoch): a changed line the request uses only partly
+            // costs an extra upload, never a missed one.
+            const uint32_t line_first = start >> line_shift;
+            const uint32_t line_last = (end - 1) >> line_shift;
             const uint64_t request_lines =
-                (full_end >= 64 ? UINT64_MAX : (uint64_t(1) << full_end) - 1) &
-                ~((uint64_t(1) << full_first) - 1);
+                (line_last >= 63 ? UINT64_MAX : (uint64_t(1) << (line_last + 1)) - 1) &
+                ~((uint64_t(1) << line_first) - 1);
             uint64_t needed = request_lines & ~shadow.verified_lines;
             skipped_bytes += uint64_t(std::popcount(request_lines & shadow.verified_lines))
                              << line_shift;
             while (needed) {
-              const uint32_t run_first = uint32_t(std::countr_zero(needed));
-              const uint32_t run_count = uint32_t(std::countr_one(needed >> run_first));
-              const uint64_t run_bits = (run_count >= 64 ? UINT64_MAX
-                                                         : (uint64_t(1) << run_count) - 1)
-                                        << run_first;
-              needed &= ~run_bits;
-              if (!compare(run_first << line_shift, run_count << line_shift)) {
+              const uint32_t line = uint32_t(std::countr_zero(needed));
+              needed &= needed - 1;
+              compared_bytes += line_bytes;
+              if (XXH3_64bits(guest + (line << line_shift), line_bytes) !=
+                  shadow.line_hashes[line]) {
                 unchanged = false;
                 break;
               }
-              shadow.verified_lines |= run_bits;
+              shadow.verified_lines |= uint64_t(1) << line;
             }
           }
           if (unchanged) {

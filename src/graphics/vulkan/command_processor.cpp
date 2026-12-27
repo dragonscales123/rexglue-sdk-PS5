@@ -9204,16 +9204,21 @@ bool VulkanCommandProcessor::UpdateBindings(const EncodeDrawPacket& packet,
         return false;
       }
       buffer_info.range = VkDeviceSize(float_constants_size);
+      // Copied in runs of consecutive used constants (the used ranges are
+      // usually contiguous), not one constant at a time.
       for (uint32_t i = 0; i < 4; ++i) {
         uint64_t float_constant_map_entry = current_float_constant_map_vertex_[i];
-        uint32_t float_constant_index;
-        while (rex::bit_scan_forward(float_constant_map_entry, &float_constant_index)) {
-          float_constant_map_entry &= ~(1ull << float_constant_index);
-          std::memcpy(
-              mapping,
-              &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) + (float_constant_index << 2)],
-              sizeof(float) * 4);
-          mapping += sizeof(float) * 4;
+        while (float_constant_map_entry) {
+          const uint32_t run_first = uint32_t(std::countr_zero(float_constant_map_entry));
+          const uint32_t run_count = uint32_t(std::countr_one(float_constant_map_entry >> run_first));
+          if (run_count >= 64) {
+            float_constant_map_entry = 0;
+          } else {
+            float_constant_map_entry &= ~(((uint64_t(1) << run_count) - 1) << run_first);
+          }
+          const size_t run_bytes = sizeof(float) * 4 * run_count;
+          std::memcpy(mapping, &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) + (run_first << 2)], run_bytes);
+          mapping += run_bytes;
         }
       }
       current_constant_buffers_up_to_date_ |= UINT32_C(1)
@@ -9233,16 +9238,21 @@ bool VulkanCommandProcessor::UpdateBindings(const EncodeDrawPacket& packet,
         return false;
       }
       buffer_info.range = VkDeviceSize(float_constants_size);
+      // Copied in runs of consecutive used constants (the used ranges are
+      // usually contiguous), not one constant at a time.
       for (uint32_t i = 0; i < 4; ++i) {
         uint64_t float_constant_map_entry = current_float_constant_map_pixel_[i];
-        uint32_t float_constant_index;
-        while (rex::bit_scan_forward(float_constant_map_entry, &float_constant_index)) {
-          float_constant_map_entry &= ~(1ull << float_constant_index);
-          std::memcpy(
-              mapping,
-              &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + (i << 8) + (float_constant_index << 2)],
-              sizeof(float) * 4);
-          mapping += sizeof(float) * 4;
+        while (float_constant_map_entry) {
+          const uint32_t run_first = uint32_t(std::countr_zero(float_constant_map_entry));
+          const uint32_t run_count = uint32_t(std::countr_one(float_constant_map_entry >> run_first));
+          if (run_count >= 64) {
+            float_constant_map_entry = 0;
+          } else {
+            float_constant_map_entry &= ~(((uint64_t(1) << run_count) - 1) << run_first);
+          }
+          const size_t run_bytes = sizeof(float) * 4 * run_count;
+          std::memcpy(mapping, &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + (i << 8) + (run_first << 2)], run_bytes);
+          mapping += run_bytes;
         }
       }
       current_constant_buffers_up_to_date_ |= UINT32_C(1)
