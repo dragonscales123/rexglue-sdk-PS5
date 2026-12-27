@@ -1110,6 +1110,26 @@ bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled, uint32_t lengt
   uint32_t block_last = page_last >> 5;
   uint32_t l2_block_first = block_first >> 6;
   uint32_t l2_block_last = block_last >> 6;
+  // Most textures are nowhere near a resolve target: reject them from the top
+  // level without the global lock, which the guest's threads and the encoding
+  // contend for. A bit set concurrently is no different from the check having
+  // run just before it was set, which the lock doesn't prevent either.
+  {
+    bool any_l2 = false;
+    for (uint32_t i = l2_block_first; i <= l2_block_last && !any_l2; ++i) {
+      uint64_t l2_block = __atomic_load_n(&scaled_resolve_pages_l2_[i], __ATOMIC_RELAXED);
+      if (i == l2_block_first) {
+        l2_block &= ~((UINT64_C(1) << (block_first & 63)) - 1);
+      }
+      if (i == l2_block_last && (block_last & 63) != 63) {
+        l2_block &= (UINT64_C(1) << ((block_last & 63) + 1)) - 1;
+      }
+      any_l2 = l2_block != 0;
+    }
+    if (!any_l2) {
+      return false;
+    }
+  }
   auto global_lock = global_critical_region_.Acquire();
   for (uint32_t i = l2_block_first; i <= l2_block_last; ++i) {
     uint64_t l2_block = scaled_resolve_pages_l2_[i];

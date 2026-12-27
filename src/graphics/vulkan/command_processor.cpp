@@ -4237,9 +4237,11 @@ void VulkanCommandProcessor::EncodeThreadMain() {
     };
     if (head_cached == tail && !has_work()) {
       // Draws come every few microseconds while a frame is being prepared -
-      // spin a little before sleeping.
+      // spin a little before sleeping. 32768 pauses (~0.5 ms, was 4096): the
+      // encoding slept ~380 times/s, and every wake-up is a system call on the
+      // preparation thread, which is the one the frame waits for.
       bool woke = false;
-      for (uint32_t i = 0; i < 4096; ++i) {
+      for (uint32_t i = 0; i < 32768; ++i) {
         _mm_pause();
         if (has_work()) {
           woke = true;
