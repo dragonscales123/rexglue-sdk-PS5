@@ -540,6 +540,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
       // Enabled - write to address.
       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
+      DiagNoteGpuWrite(mem_addr, 3);
       memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
       OnGuestSyncPoint(GuestSyncPoint::kGpuSignal);
     }
@@ -1274,6 +1275,26 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
                   static_cast<double>(elapsed_ms),
               diag_sleep_ms, static_cast<double>(diag_slept_us) / 1000.0,
               REXCVAR_GET(vsync) ? 1 : 0);
+          {
+            uint32_t busiest = 0, busiest_count = 0;
+            for (const DiagWaitSite& site : diag_sites) {
+              if ((site.info & 0x10) && site.count > busiest_count) {
+                busiest = site.addr;
+                busiest_count = site.count;
+              }
+            }
+            const uint32_t watched = g_diag_wait_addr.load(std::memory_order_relaxed);
+            if (watched) {
+              REXGPU_INFO("WAIT_REG_MEM   GPU writes to 0x{:08X}: MEM_WRITE {} COND_WRITE {} "
+                          "EVENT_WRITE_SHD {} scratch {}",
+                          watched, g_diag_wait_writes[0].exchange(0),
+                          g_diag_wait_writes[1].exchange(0), g_diag_wait_writes[2].exchange(0),
+                          g_diag_wait_writes[3].exchange(0));
+            }
+            if (busiest) {
+              g_diag_wait_addr.store(busiest, std::memory_order_relaxed);
+            }
+          }
           for (DiagWaitSite& site : diag_sites) {
             if (site.count) {
               REXGPU_INFO("WAIT_REG_MEM   {} 0x{:08X} op {} ref 0x{:X} mask 0x{:X}: {} waits, "
@@ -1381,6 +1402,20 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
   return true;
 }
 
+namespace {
+// Diagnostic for the WAIT_REG_MEM log: the address of the busiest long wait,
+// and GPU packets writing to it (so the log shows whether the GPU itself or
+// the guest CPU releases the wait). 0 = no address yet.
+std::atomic<uint32_t> g_diag_wait_addr{0};
+std::atomic<uint32_t> g_diag_wait_writes[4];  // MEM_WRITE, COND_WRITE, EVENT_WRITE_SHD, scratch
+inline void DiagNoteGpuWrite(uint32_t addr, uint32_t kind) {
+  const uint32_t watched = g_diag_wait_addr.load(std::memory_order_relaxed);
+  if (watched && (addr & ~uint32_t(3)) == (watched & ~uint32_t(3))) {
+    g_diag_wait_writes[kind].fetch_add(1, std::memory_order_relaxed);
+  }
+}
+}  // namespace
+
 bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader, uint32_t packet,
                                                     uint32_t count) {
   uint32_t write_addr = reader->ReadAndSwap<uint32_t>();
@@ -1390,6 +1425,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader, 
     auto endianness = static_cast<xenos::Endian>(write_addr & 0x3);
     auto addr = write_addr & ~0x3;
     write_data = GpuSwap(write_data, endianness);
+    DiagNoteGpuWrite(addr, 0);
     memory::store(memory_->TranslatePhysical(addr), write_data);
     write_addr += 4;
   }
@@ -1451,6 +1487,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
       auto endianness = static_cast<xenos::Endian>(write_reg_addr & 0x3);
       write_reg_addr &= ~0x3;
       write_data = GpuSwap(write_data, endianness);
+      DiagNoteGpuWrite(write_reg_addr, 1);
       memory::store(memory_->TranslatePhysical(write_reg_addr), write_data);
     } else {
       // Register.
@@ -1496,6 +1533,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
   address &= ~0x3;
   data_value = GpuSwap(data_value, endianness);
+  DiagNoteGpuWrite(address, 2);
   memory::store(memory_->TranslatePhysical(address), data_value);
   return true;
 }
