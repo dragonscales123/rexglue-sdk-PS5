@@ -488,6 +488,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   void OcclusionQueryRenderPassEnding();
   // Writes the results of queries whose submission has completed to the guest.
   void DeliverCompletedOcclusionQueries();
+  void ProcessOcclusionEvent(bool is_end, uint32_t sample_count_addr);
   void OnWaitTick() override;
   VkQueryControlFlags OcclusionQueryControlFlags() const;
   void LogOcclusionQueryStats();
@@ -1016,6 +1017,10 @@ class VulkanCommandProcessor : public CommandProcessor {
     CommandStream prep_commands;
     // False if only the preparation commands are queued (dropped draw).
     bool has_draw = false;
+    // A guest occlusion query begin (1) or end (2) at this point of the
+    // commands, for the sample counts at occlusion_address.
+    uint8_t occlusion_event = 0;
+    uint32_t occlusion_address = 0;
     // Non-zero: submit the encoded part of the submission right after this
     // packet (memexport readback copy) - FlushPartialSubmission.
     uint64_t partial_flush_seq = 0;
@@ -1242,6 +1247,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   uint64_t occlusion_draws_recorded_ = 0;
   // Queries are reset on the host and read as soon as they've run.
   bool occlusion_query_host_reset_ = false;
+  // How many results are pending, for the command thread to see without
+  // draining the encoding (written by whichever thread owns the queries).
+  std::atomic<uint32_t> occlusion_pending_hint_{0};
   struct OcclusionStats {
     std::chrono::steady_clock::time_point since{};
     uint64_t begun = 0;
@@ -1251,6 +1259,7 @@ class VulkanCommandProcessor : public CommandProcessor {
     uint64_t failed = 0;
     uint64_t min_nonzero = UINT64_MAX;
     uint64_t max = 0;
+    uint64_t calls = 0;
   } occlusion_stats_;
   struct VertexBufferState {
     uint32_t address = UINT32_MAX;

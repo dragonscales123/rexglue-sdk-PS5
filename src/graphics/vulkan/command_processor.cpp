@@ -870,19 +870,16 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
   if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_) {
     return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
   }
-  // Occlusion queries are recorded into the main command buffer between draws.
-  DrainEncodeQueue(DrainSource::kOcclusionQuery);
 
   // (From upstream.) Direct3D on the Xbox 360 issues a query as two
   // ZPASS_DONE events with different sample count addresses: the begin one,
   // and the end one, which it marks with kQueryFinished beforehand. It
   // subtracts the begin counts from the end counts, and waits for the GPU to
   // overwrite the marker. So the end structure gets the host result when the
-  // submission has completed, without waiting for it here; until then the
-  // marker tells the guest that the result isn't ready (Fable II counts such
-  // cells as pending and draws them). Requiring one address for both, as
-  // before, turned host queries off at the first query, so nothing was ever
-  // culled.
+  // query has run, without waiting for it here; until then the marker tells
+  // the guest that the result isn't ready (Fable II counts such cells as
+  // pending and draws them). Requiring one address for both, as before,
+  // turned host queries off at the first query, so nothing was ever culled.
   const uint32_t kQueryFinished = rex::byte_swap(0xFFFFFEED);
   assert_true(count == 1);
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
@@ -897,15 +894,38 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
   bool is_end =
       sample_counts->ZPass_A == kQueryFinished || sample_counts->ZPass_B == kQueryFinished ||
       sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
+  if (!is_end) {
+    // The end counts are reported relative to zero.
+    std::memset(sample_counts, 0, sizeof(xenos::xe_gpu_depth_sample_counts));
+  }
 
+  if (encode_thread_enabled_) {
+    // The query is begun or ended between the draws around it by the encoding
+    // thread, which records them, instead of waiting here for it to catch up
+    // (about 12,000 times a second at Bowerstone).
+    EncodeDrawPacket& encode_packet = AcquireEncodeDrawPacket();
+    encode_packet.occlusion_event = is_end ? 2 : 1;
+    encode_packet.occlusion_address = sample_count_addr;
+    QueueEncodeDrawPacket();
+    return true;
+  }
+  // Occlusion queries are recorded into the main command buffer between draws.
+  DrainEncodeQueue(DrainSource::kOcclusionQuery);
+  ProcessOcclusionEvent(is_end, sample_count_addr);
+  return true;
+}
+
+void VulkanCommandProcessor::ProcessOcclusionEvent(bool is_end, uint32_t sample_count_addr) {
+  // On the thread that records the main command buffer at this point of the
+  // guest's commands: the encoding thread, or the command thread with the
+  // encoding drained.
+  if (REXCVAR_GET(log_occlusion_queries)) {
+    LogOcclusionQueryStats();
+  }
   DeliverCompletedOcclusionQueries();
 
   const uint32_t visible_samples =
       uint32_t(std::max(REXCVAR_GET(query_occlusion_fake_sample_count), int32_t(1)));
-
-  if (REXCVAR_GET(log_occlusion_queries)) {
-    LogOcclusionQueryStats();
-  }
 
   if (!is_end) {
     ++occlusion_stats_.begun;
@@ -915,14 +935,12 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
       deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
                                              active_occlusion_query_.host_index);
     }
-    // The end counts are reported relative to zero.
-    std::memset(sample_counts, 0, sizeof(xenos::xe_gpu_depth_sample_counts));
     active_occlusion_query_ = {};
     active_occlusion_query_.valid = true;
     uint32_t host_index;
-    if (!BeginSubmission(true) || !AcquireOcclusionQueryIndex(host_index, true)) {
+    if (!submission_open_ || !AcquireOcclusionQueryIndex(host_index, true)) {
       active_occlusion_query_.state = OcclusionQueryState::kUnmeasurable;
-      return true;
+      return;
     }
     active_occlusion_query_.host_index = host_index;
     active_occlusion_query_.draws_at_begin = occlusion_draws_recorded_;
@@ -933,7 +951,7 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
     } else {
       active_occlusion_query_.state = OcclusionQueryState::kWaitingForRenderPass;
     }
-    return true;
+    return;
   }
 
   ActiveOcclusionQuery query = active_occlusion_query_;
@@ -942,13 +960,14 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
     deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_, query.host_index);
     occlusion_queries_pending_.push_back(
         PendingOcclusionQuery{sample_count_addr, query.host_index, GetCurrentSubmission()});
-    return true;
+    occlusion_pending_hint_.store(uint32_t(occlusion_queries_pending_.size()),
+                                  std::memory_order_relaxed);
+    return;
   }
   // Nothing was measured (no begin, nothing drawn, or the query couldn't be
   // kept): report the object as visible.
   WriteGuestOcclusionResult(sample_count_addr, visible_samples);
   ++occlusion_stats_.reported_visible;
-  return true;
 }
 
 std::string VulkanCommandProcessor::GetWindowTitleText() const {
@@ -3940,6 +3959,7 @@ VulkanCommandProcessor::EncodeDrawPacket& VulkanCommandProcessor::AcquireEncodeD
   packet.image_infos.clear();
   packet.deferred_requests.clear();
   packet.has_resolve = false;
+  packet.occlusion_event = 0;
   packet.partial_flush_seq = 0;
   packet.partial_flush = false;
   return packet;
@@ -4359,6 +4379,10 @@ void VulkanCommandProcessor::EncodeQueuedPacket(EncodeDrawPacket& packet) {
 #if REX_ENCODE_PROFILING
   const uint64_t draw_start = __rdtsc();
 #endif
+  if (packet.occlusion_event) {
+    ProcessOcclusionEvent(packet.occlusion_event == 2, packet.occlusion_address);
+    packet.occlusion_event = 0;
+  }
   if (packet.has_resolve) {
     render_target_cache_->ExecuteResolve(packet.resolve, *shared_memory_, *texture_cache_);
   }
@@ -7043,8 +7067,12 @@ bool VulkanCommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out
     uint32_t block = occlusion_query_block_next_;
     uint64_t block_last_submission = occlusion_query_block_last_submission_[block];
     if (block_last_submission > submission_completed_) {
-      // Its previous queries are still in flight (rare: 8 submissions with
-      // queries ago).
+      // Its previous queries are still in flight (rare: 8 blocks ago). The
+      // command thread may wait for them; the encoding thread reports the
+      // query as visible instead.
+      if (IsEncodeThread()) {
+        return false;
+      }
       CheckSubmissionFenceAndDeviceLoss(block_last_submission);
       if (submission_completed_ < block_last_submission) {
         return false;
@@ -7059,7 +7087,7 @@ bool VulkanCommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out
                                                   block * kOcclusionQueryBlockSize,
                                                   kOcclusionQueryBlockSize);
     } else {
-      if (!submission_open_ && !BeginSubmission(true)) {
+      if (!submission_open_) {
         return false;
       }
       EndRenderPass();
@@ -7171,12 +7199,28 @@ void VulkanCommandProcessor::DeliverCompletedOcclusionQueries() {
     WriteGuestOcclusionResult(query.end_address, samples);
     occlusion_queries_pending_.pop_front();
   }
+  occlusion_pending_hint_.store(uint32_t(occlusion_queries_pending_.size()),
+                                std::memory_order_relaxed);
 }
 
 void VulkanCommandProcessor::OnWaitTick() {
   // (From upstream.) The guest may poll for query results while no commands
   // arrive.
-  if (occlusion_queries_pending_.empty() || device_lost_) {
+  if (device_lost_ || !occlusion_query_resources_available_) {
+    return;
+  }
+  // The query state belongs to the encoding thread while it runs: only drain
+  // it when it has said there are results to wait for.
+  if (!occlusion_pending_hint_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  if (encode_thread_enabled_) {
+    if (IsEncodeThread()) {
+      return;
+    }
+    DrainEncodeQueue(DrainSource::kOcclusionQuery);
+  }
+  if (occlusion_queries_pending_.empty()) {
     return;
   }
   // A query still in the open submission never completes while the guest
@@ -7199,6 +7243,10 @@ VkQueryControlFlags VulkanCommandProcessor::OcclusionQueryControlFlags() const {
 }
 
 void VulkanCommandProcessor::LogOcclusionQueryStats() {
+  // A clock read is a slow call on the PS5: look at it every 1024 queries.
+  if (++occlusion_stats_.calls & 1023) {
+    return;
+  }
   const auto now = std::chrono::steady_clock::now();
   if (occlusion_stats_.since == std::chrono::steady_clock::time_point{}) {
     occlusion_stats_.since = now;
@@ -7214,8 +7262,10 @@ void VulkanCommandProcessor::LogOcclusionQueryStats() {
       occlusion_stats_.reported_visible, occlusion_stats_.failed,
       occlusion_stats_.min_nonzero == UINT64_MAX ? 0 : occlusion_stats_.min_nonzero,
       occlusion_stats_.max, occlusion_queries_pending_.size());
+  const uint64_t calls = occlusion_stats_.calls;
   occlusion_stats_ = {};
   occlusion_stats_.since = now;
+  occlusion_stats_.calls = calls;
 }
 
 void VulkanCommandProcessor::DisableHostOcclusionQueries() {
