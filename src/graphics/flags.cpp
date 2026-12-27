@@ -19,6 +19,13 @@ REXCVAR_DEFINE_BOOL(native_2x_msaa, true, "GPU", "Enable native 2x MSAA");
 REXCVAR_DEFINE_BOOL(depth_float24_round, false, "GPU", "Round float24 depth values");
 REXCVAR_DEFINE_BOOL(depth_float24_convert_in_pixel_shader, false, "GPU",
                     "Convert float24 depth in pixel shader");
+REXCVAR_DEFINE_BOOL(edram_skip_layout_mismatch_transfers, true, "GPU",
+                    "Don't copy EDRAM contents between two host render targets that lay the "
+                    "same EDRAM memory out differently (different pitch, sample count or bytes "
+                    "per pixel): the pixels would arrive scrambled, so a game can only be "
+                    "reusing the memory, not the picture. Copies to and from 4x multisampled "
+                    "views, which Direct3D 9 uses for clearing, are kept (Vulkan)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(depth_float24_absolute_polygon_offset, false, "GPU",
                     "Host render targets: apply the constant polygon offset of draws into float24 "
                     "depth as an absolute value, as the ROV path does, instead of the host's "

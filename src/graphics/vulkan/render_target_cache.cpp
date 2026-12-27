@@ -1475,6 +1475,46 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
       }
       depth_overwritten_by_next_update_ = false;
 
+      if (REXCVAR_GET(edram_skip_layout_mismatch_transfers)) {
+        // (From upstream.) Transfers between render targets with different
+        // EDRAM layouts carry no usable picture: the pixels would arrive
+        // scrambled, so the game can only be reusing the memory. Each render
+        // target keeps its own previous contents instead. Not when either is
+        // 4x multisampled: Direct3D 9 on the Xbox 360 clears a surface through
+        // a 4x view of the same memory, and a cleared area is the same picture
+        // in any layout. (Steam Deck, Fable II: 171 -> 81 transfers per frame.)
+        auto* transfers = const_cast<std::vector<Transfer>*>(last_update_transfers());
+        for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+          RenderTarget* dest = depth_and_color_render_targets[i];
+          if (!dest || transfers[i].empty()) {
+            continue;
+          }
+          const RenderTargetKey dest_key = dest->key();
+          size_t kept = 0;
+          for (size_t t = 0; t < transfers[i].size(); ++t) {
+            const Transfer& transfer = transfers[i][t];
+            bool skip = false;
+            if (transfer.source) {
+              const RenderTargetKey source_key = transfer.source->key();
+              const bool layout_mismatch =
+                  source_key.pitch_tiles_at_32bpp != dest_key.pitch_tiles_at_32bpp ||
+                  source_key.msaa_samples != dest_key.msaa_samples ||
+                  source_key.Is64bpp() != dest_key.Is64bpp();
+              const bool clear_alias = source_key.msaa_samples == xenos::MsaaSamples::k4X ||
+                                       dest_key.msaa_samples == xenos::MsaaSamples::k4X;
+              skip = layout_mismatch && !clear_alias;
+            }
+            if (!skip) {
+              if (kept != t) {
+                transfers[i][kept] = transfer;
+              }
+              ++kept;
+            }
+          }
+          transfers[i].erase(transfers[i].begin() + kept, transfers[i].end());
+        }
+      }
+
       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
                                        depth_and_color_render_targets, last_update_transfers());
 

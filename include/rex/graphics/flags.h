@@ -43,6 +43,7 @@ REXCVAR_DECLARE(int32_t, query_occlusion_fake_sample_count);
 REXCVAR_DECLARE(bool, depth_float24_round);
 REXCVAR_DECLARE(bool, depth_float24_convert_in_pixel_shader);
 REXCVAR_DECLARE(bool, depth_float24_absolute_polygon_offset);
+REXCVAR_DECLARE(bool, edram_skip_layout_mismatch_transfers);
 REXCVAR_DECLARE(bool, depth_transfer_not_equal_test);
 REXCVAR_DECLARE(bool, native_stencil_value_output);
 REXCVAR_DECLARE(bool, native_stencil_value_output_d3d12_intel);
