@@ -49,6 +49,21 @@ REXCVAR_DEFINE_INT32(gpu_wait_reg_mem_slice_us, 100, "GPU",
                      "WAIT_REG_MEM with a wait hint (vsync on): sleep in slices of this many "
                      "microseconds, re-checking the condition, instead of the whole hinted "
                      "millisecond at once. 0 = the whole hint at once.");
+
+namespace {
+// Diagnostic for the WAIT_REG_MEM log: the address of the busiest long wait,
+// and GPU packets writing to it (so the log shows whether the GPU itself or
+// the guest CPU releases the wait). 0 = no address yet.
+std::atomic<uint32_t> g_diag_wait_addr{0};
+std::atomic<uint32_t> g_diag_wait_writes[4];  // MEM_WRITE, COND_WRITE, EVENT_WRITE_SHD, scratch
+inline void DiagNoteGpuWrite(uint32_t addr, uint32_t kind) {
+  const uint32_t watched = g_diag_wait_addr.load(std::memory_order_relaxed);
+  if (watched && (addr & ~uint32_t(3)) == (watched & ~uint32_t(3))) {
+    g_diag_wait_writes[kind].fetch_add(1, std::memory_order_relaxed);
+  }
+}
+}  // namespace
+
 REXCVAR_DEFINE_BOOL(gpu_parse_thread, true, "GPU",
                     "Parse the PM4 command stream on a separate thread, which drops rewrites of "
                     "unchanged shader constants and forwards everything else, in order, to the "
@@ -1401,20 +1416,6 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
 
   return true;
 }
-
-namespace {
-// Diagnostic for the WAIT_REG_MEM log: the address of the busiest long wait,
-// and GPU packets writing to it (so the log shows whether the GPU itself or
-// the guest CPU releases the wait). 0 = no address yet.
-std::atomic<uint32_t> g_diag_wait_addr{0};
-std::atomic<uint32_t> g_diag_wait_writes[4];  // MEM_WRITE, COND_WRITE, EVENT_WRITE_SHD, scratch
-inline void DiagNoteGpuWrite(uint32_t addr, uint32_t kind) {
-  const uint32_t watched = g_diag_wait_addr.load(std::memory_order_relaxed);
-  if (watched && (addr & ~uint32_t(3)) == (watched & ~uint32_t(3))) {
-    g_diag_wait_writes[kind].fetch_add(1, std::memory_order_relaxed);
-  }
-}
-}  // namespace
 
 bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader, uint32_t packet,
                                                     uint32_t count) {
