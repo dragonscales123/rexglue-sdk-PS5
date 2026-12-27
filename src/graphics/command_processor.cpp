@@ -1350,6 +1350,10 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
                            std::chrono::steady_clock::now() - sleep_start)
                            .count());
           diag_slept_us += slept_us;
+#if REX_PLATFORM_PS5
+          rex::ps5prof::counters().wait_reg_mem_ns.fetch_add(slept_us * 1000,
+                                                             std::memory_order_relaxed);
+#endif
           if (diag_site) {
             diag_site->slept_us += slept_us;
           }

@@ -2751,6 +2751,56 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
             double(swap_tsc - previous_swap_tsc);
         encode_wait_counts_[2] = uint64_t(double(encode_wait_counts_[2]) * ns_per_tick);
         encode_wait_counts_[5] = uint64_t(double(encode_wait_counts_[5]) * ns_per_tick);
+        // Per-frame split of this thread's time (logged every 5 s): waiting
+        // for the guest (nothing parsed yet, or a hinted WAIT_REG_MEM),
+        // waiting for the encoding (full ring or drains), and the rest - its
+        // own work. Frames over 17.5 ms (a missed 60 fps frame) are summed
+        // separately.
+        {
+          struct FrameDiag {
+            uint64_t frames = 0, frame_ns = 0, guest_ns = 0, encode_ns = 0;
+          };
+          static FrameDiag fast, slow;
+          static uint32_t buckets[4] = {};  // <=17.5, <=25.8, <=34.2, longer (ms)
+          static uint64_t last_guest_ns = 0;
+          static std::chrono::steady_clock::time_point window_start = swap_time;
+          auto& c = rex::ps5prof::counters();
+          const uint64_t guest_total = c.parse_consumer_idle_ns.load(std::memory_order_relaxed) +
+                                       c.wait_reg_mem_ns.load(std::memory_order_relaxed);
+          const uint64_t frame_ns = uint64_t(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(swap_time - previous_swap_time)
+                  .count());
+          const uint64_t guest_ns = last_guest_ns ? guest_total - last_guest_ns : 0;
+          last_guest_ns = guest_total;
+          const uint64_t encode_ns = encode_wait_counts_[2] + encode_wait_counts_[5];
+          FrameDiag& d = frame_ns > 17500000 ? slow : fast;
+          ++d.frames;
+          d.frame_ns += frame_ns;
+          d.guest_ns += std::min(guest_ns, frame_ns);
+          d.encode_ns += std::min(encode_ns, frame_ns);
+          ++buckets[frame_ns <= 17500000 ? 0 : frame_ns <= 25800000 ? 1 : frame_ns <= 34200000 ? 2 : 3];
+          if (swap_time - window_start >= std::chrono::seconds(5)) {
+            auto ms = [](const FrameDiag& f, uint64_t v) {
+              return f.frames ? double(v) / double(f.frames) / 1e6 : 0.0;
+            };
+            auto line = [&](const char* name, const FrameDiag& f) {
+              const double frame = ms(f, f.frame_ns), guest = ms(f, f.guest_ns),
+                           encode = ms(f, f.encode_ns);
+              REXGPU_INFO("[frame-split] {} frames {}: avg {:.2f} ms = own work {:.2f} + "
+                          "waiting for guest {:.2f} + waiting for encoding {:.2f}",
+                          name, f.frames, frame, std::max(0.0, frame - guest - encode), guest,
+                          encode);
+            };
+            REXGPU_INFO("[frame-split] frame times: <=17.5 ms {} | <=25.8 {} | <=34.2 {} | longer {}",
+                        buckets[0], buckets[1], buckets[2], buckets[3]);
+            line("fast", fast);
+            line("slow", slow);
+            fast = {};
+            slow = {};
+            std::memset(buckets, 0, sizeof(buckets));
+            window_start = swap_time;
+          }
+        }
       } else {
         encode_wait_counts_[2] = 0;
         encode_wait_counts_[5] = 0;

@@ -88,6 +88,8 @@ struct Counters {
   std::atomic<uint64_t> parse_sync_waits{0};
   std::atomic<uint64_t> parse_sync_wait_ns{0};
   std::atomic<uint64_t> parse_consumer_idle_ns{0};
+  // GPU command thread asleep in hinted WAIT_REG_MEMs (waiting for the guest).
+  std::atomic<uint64_t> wait_reg_mem_ns{0};
   std::atomic<uint64_t> partial_wait_ns{0};
   // Shared memory requests by source (SharedMemory::RequestSource): calls,
   // requested bytes, hot-page bytes compared, bytes uploaded.
