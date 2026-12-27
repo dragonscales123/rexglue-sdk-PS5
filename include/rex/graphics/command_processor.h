@@ -175,6 +175,9 @@ class CommandProcessor {
   virtual void MakeCoherent();
   virtual void PrepareForWait();
   virtual void ReturnFromWait();
+  // Called while a packet waits for the guest (WAIT_REG_MEM sleeps), on the
+  // thread that executes packets.
+  virtual void OnWaitTick() {}
 
   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);
   virtual void OnPrimaryBufferEnd() {}

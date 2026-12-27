@@ -1264,6 +1264,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         }
         rex::thread::SyncMemory();
         ReturnFromWait();
+        // The guest may be waiting for something only the host produces
+        // asynchronously, such as occlusion query results.
+        OnWaitTick();
 
         if (!worker_running_) {
           // Short-circuited exit.

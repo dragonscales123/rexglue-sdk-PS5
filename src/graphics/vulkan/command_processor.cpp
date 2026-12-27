@@ -63,6 +63,10 @@
 #include <rex/ui/vulkan/util.h>
 
 // Legacy backend compatibility aliases for shared readback controls.
+REXCVAR_DEFINE_BOOL(occlusion_query_precise, true, "GPU",
+                    "Ask Vulkan for exact occlusion query sample counts (precise queries)");
+REXCVAR_DEFINE_BOOL(log_occlusion_queries, true, "GPU",
+                    "Log occlusion query statistics every 5 seconds");
 REXCVAR_DEFINE_BOOL(vulkan_encode_resolves, true, "GPU/Vulkan",
                     "With the draw encoding thread, do the render target part of resolves "
                     "(dumps, copy, clears) on that thread in draw order, instead of waiting for "
@@ -896,7 +900,12 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
   const uint32_t visible_samples =
       uint32_t(std::max(REXCVAR_GET(query_occlusion_fake_sample_count), int32_t(1)));
 
+  if (REXCVAR_GET(log_occlusion_queries)) {
+    LogOcclusionQueryStats();
+  }
+
   if (!is_end) {
+    ++occlusion_stats_.begun;
     if (active_occlusion_query_.valid &&
         active_occlusion_query_.state == OcclusionQueryState::kInRenderPass) {
       // A begin without an end: drop the previous query.
@@ -915,7 +924,8 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
     active_occlusion_query_.host_index = host_index;
     active_occlusion_query_.draws_at_begin = occlusion_draws_recorded_;
     if (in_render_pass_) {
-      deferred_command_buffer_.CmdVkBeginQuery(occlusion_query_pool_, host_index, 0);
+      deferred_command_buffer_.CmdVkBeginQuery(occlusion_query_pool_, host_index,
+                                               OcclusionQueryControlFlags());
       active_occlusion_query_.state = OcclusionQueryState::kInRenderPass;
     } else {
       active_occlusion_query_.state = OcclusionQueryState::kWaitingForRenderPass;
@@ -934,6 +944,7 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
   // Nothing was measured (no begin, nothing drawn, or the query couldn't be
   // kept): report the object as visible.
   WriteGuestOcclusionResult(sample_count_addr, visible_samples);
+  ++occlusion_stats_.reported_visible;
   return true;
 }
 
@@ -7048,7 +7059,8 @@ void VulkanCommandProcessor::OcclusionQueryRenderPassBegun() {
     return;
   }
   deferred_command_buffer_.CmdVkBeginQuery(occlusion_query_pool_,
-                                           active_occlusion_query_.host_index, 0);
+                                           active_occlusion_query_.host_index,
+                                           OcclusionQueryControlFlags());
   active_occlusion_query_.state = OcclusionQueryState::kInRenderPass;
 }
 
@@ -7090,12 +7102,59 @@ void VulkanCommandProcessor::DeliverCompletedOcclusionQueries() {
     if (result != VK_SUCCESS) {
       // Not expected after the fence: report visible rather than hide things.
       samples = uint64_t(std::max(REXCVAR_GET(query_occlusion_fake_sample_count), int32_t(1)));
+      ++occlusion_stats_.failed;
     } else {
       samples = NormalizeOcclusionSamples(samples);
+      ++occlusion_stats_.measured;
+      if (!samples) {
+        ++occlusion_stats_.zero;
+      } else {
+        occlusion_stats_.min_nonzero = std::min(occlusion_stats_.min_nonzero, samples);
+        occlusion_stats_.max = std::max(occlusion_stats_.max, samples);
+      }
     }
     WriteGuestOcclusionResult(query.end_address, samples);
     occlusion_queries_pending_.pop_front();
   }
+}
+
+void VulkanCommandProcessor::OnWaitTick() {
+  // (From upstream.) The guest may poll for query results while no commands
+  // arrive.
+  if (occlusion_queries_pending_.empty()) {
+    return;
+  }
+  CheckSubmissionFenceAndDeviceLoss(0);
+  DeliverCompletedOcclusionQueries();
+}
+
+VkQueryControlFlags VulkanCommandProcessor::OcclusionQueryControlFlags() const {
+  // Exact sample counts: without the flag the driver may count approximately,
+  // which only says visible or not.
+  return (REXCVAR_GET(occlusion_query_precise) &&
+          GetVulkanDevice()->properties().occlusionQueryPrecise)
+             ? VkQueryControlFlags(VK_QUERY_CONTROL_PRECISE_BIT)
+             : VkQueryControlFlags(0);
+}
+
+void VulkanCommandProcessor::LogOcclusionQueryStats() {
+  const auto now = std::chrono::steady_clock::now();
+  if (occlusion_stats_.since == std::chrono::steady_clock::time_point{}) {
+    occlusion_stats_.since = now;
+    return;
+  }
+  if (now - occlusion_stats_.since < std::chrono::seconds(5)) {
+    return;
+  }
+  REXGPU_INFO(
+      "[occlusion] 5 s: begun {} measured {} zero {} reported-visible {} failed {} "
+      "samples min {} max {} (pending {})",
+      occlusion_stats_.begun, occlusion_stats_.measured, occlusion_stats_.zero,
+      occlusion_stats_.reported_visible, occlusion_stats_.failed,
+      occlusion_stats_.min_nonzero == UINT64_MAX ? 0 : occlusion_stats_.min_nonzero,
+      occlusion_stats_.max, occlusion_queries_pending_.size());
+  occlusion_stats_ = {};
+  occlusion_stats_.since = now;
 }
 
 void VulkanCommandProcessor::DisableHostOcclusionQueries() {

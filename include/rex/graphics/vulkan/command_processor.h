@@ -488,6 +488,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   void OcclusionQueryRenderPassEnding();
   // Writes the results of queries whose submission has completed to the guest.
   void DeliverCompletedOcclusionQueries();
+  void OnWaitTick() override;
+  VkQueryControlFlags OcclusionQueryControlFlags() const;
+  void LogOcclusionQueryStats();
   void DisableHostOcclusionQueries();
   uint64_t NormalizeOcclusionSamples(uint64_t samples) const;
   void WriteGuestOcclusionResult(uint32_t sample_count_address, uint64_t samples);
@@ -1237,6 +1240,16 @@ class VulkanCommandProcessor : public CommandProcessor {
   // Guest draws recorded into the main command buffer, to tell whether a
   // render pass that ends mid-query had drawn anything.
   uint64_t occlusion_draws_recorded_ = 0;
+  struct OcclusionStats {
+    std::chrono::steady_clock::time_point since{};
+    uint64_t begun = 0;
+    uint64_t measured = 0;
+    uint64_t zero = 0;
+    uint64_t reported_visible = 0;
+    uint64_t failed = 0;
+    uint64_t min_nonzero = UINT64_MAX;
+    uint64_t max = 0;
+  } occlusion_stats_;
   struct VertexBufferState {
     uint32_t address = UINT32_MAX;
     uint32_t size = UINT32_MAX;
