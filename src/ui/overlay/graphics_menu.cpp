@@ -90,8 +90,9 @@ enum Row {
 struct State {
   bool loaded = false;
   int running_scale = 0;  // Index of the scale this run started with.
-  // Exact float24 depth (depth_float24_convert_in_pixel_shader): Fable II's
-  // glowing trail needs it; costs some GPU time. Applies after a restart.
+  // Exact float24 depth (depth_float24_convert_in_pixel_shader): no longer
+  // needed for Fable II's glowing trail; costs some GPU time. Applies after a
+  // restart.
   bool accurate_depth = false;
   bool running_accurate_depth = false;
   Values values;
@@ -216,6 +217,7 @@ bool Save(const Values& v) {
   std::fprintf(file,
                "# Written by the in-game graphics menu (touchpad + Options).\n"
                "# Loaded at startup after ps5-env.txt, so these settings win.\n"
+               "# graphics-menu-version 2\n"
                "REX_DRAW_RESOLUTION_SCALE_X=%d\n"
                "REX_DRAW_RESOLUTION_SCALE_Y=%d\n"
                "REX_ANISOTROPIC_OVERRIDE=%d\n"
@@ -410,7 +412,7 @@ void GraphicsMenuDialog::OnDraw(ImGuiIO& io) {
         : state.frame_gen_quality ? "Lossless Quality (30 -> 60)"
                                   : "Lossless (30 -> 60)",
         state.frame_gen_half_flow ? "Half (faster)" : "Full",
-        state.accurate_depth ? "On (glowing trail)" : "Off (faster)",
+        state.accurate_depth ? "On (slower)" : "Off",
     };
     const ImVec4 selected_color(1.0f, 0.82f, 0.3f, 1.0f);
     const ImVec4 dim_color(0.7f, 0.7f, 0.7f, 1.0f);
