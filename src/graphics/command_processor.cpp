@@ -45,6 +45,10 @@
 #endif
 
 REXCVAR_DEFINE_BOOL(vsync, true, "GPU", "Enable vertical sync");
+REXCVAR_DEFINE_INT32(gpu_wait_reg_mem_slice_us, 100, "GPU",
+                     "WAIT_REG_MEM with a wait hint (vsync on): sleep in slices of this many "
+                     "microseconds, re-checking the condition, instead of the whole hinted "
+                     "millisecond at once. 0 = the whole hint at once.");
 REXCVAR_DEFINE_BOOL(gpu_parse_thread, true, "GPU",
                     "Parse the PM4 command stream on a separate thread, which drops rewrites of "
                     "unchanged shader constants and forwards everything else, in order, to the "
@@ -1186,8 +1190,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   bool is_memory = (wait_info & 0x10) != 0;
   last_wait_was_coherency_ = !is_memory && poll_reg_addr == XE_GPU_REG_COHER_STATUS_HOST;
 
-  bool matched = false;
-  do {
+  auto check = [&]() {
     uint32_t value = 0;
     if (is_memory) {
       value =
@@ -1202,30 +1205,26 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
     }
     switch (wait_info & 0x7) {
       case 0x0:  // Never.
-        matched = false;
-        break;
+        return false;
       case 0x1:  // Less than reference.
-        matched = (value & mask) < ref;
-        break;
+        return (value & mask) < ref;
       case 0x2:  // Less than or equal to reference.
-        matched = (value & mask) <= ref;
-        break;
+        return (value & mask) <= ref;
       case 0x3:  // Equal to reference.
-        matched = (value & mask) == ref;
-        break;
+        return (value & mask) == ref;
       case 0x4:  // Not equal to reference.
-        matched = (value & mask) != ref;
-        break;
+        return (value & mask) != ref;
       case 0x5:  // Greater than or equal to reference.
-        matched = (value & mask) >= ref;
-        break;
+        return (value & mask) >= ref;
       case 0x6:  // Greater than reference.
-        matched = (value & mask) > ref;
-        break;
-      case 0x7:  // Always
-        matched = true;
-        break;
+        return (value & mask) > ref;
+      default:  // Always
+        return true;
     }
+  };
+  bool matched = false;
+  do {
+    matched = check();
     if (!matched) {
       // Wait.
       if (wait >= 0x100) {
@@ -1234,6 +1233,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         // sleeps here mean the guest's own frame loop is pacing itself.
         static uint64_t diag_waits = 0;
         static uint64_t diag_sleep_ms = 0;
+        static uint64_t diag_slept_us = 0;
         static auto diag_last_log =
             std::chrono::steady_clock::now();
         diag_waits++;
@@ -1247,13 +1247,15 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
                                       .count();
           REXGPU_INFO(
               "WAIT_REG_MEM long-waits: {} in {} ms "
-              "(~{:.1f}/s, total sleep {} ms/s, vsync={})",
+              "(~{:.1f}/s, hinted sleep {} ms/s, slept {:.1f} ms/s, vsync={})",
               diag_waits, elapsed_ms,
               1000.0 * static_cast<double>(diag_waits) /
                   static_cast<double>(elapsed_ms),
-              diag_sleep_ms, REXCVAR_GET(vsync) ? 1 : 0);
+              diag_sleep_ms, static_cast<double>(diag_slept_us) / 1000.0,
+              REXCVAR_GET(vsync) ? 1 : 0);
           diag_waits = 0;
           diag_sleep_ms = 0;
+          diag_slept_us = 0;
           diag_last_log = now_log;
         }
         PrepareForWait();
@@ -1261,7 +1263,25 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
           // User wants it fast and dangerous.
           rex::thread::MaybeYield();
         } else {
-          rex::thread::Sleep(std::chrono::milliseconds(wait / 0x100));
+          // The hint is a whole millisecond, but what the guest waits for
+          // (usually its own render thread writing a fence) mostly arrives
+          // far sooner, and this is the thread the frame waits for: sleep in
+          // short slices, re-checking, up to the same total.
+          const auto sleep_start = std::chrono::steady_clock::now();
+          const int32_t slice_us = REXCVAR_GET(gpu_wait_reg_mem_slice_us);
+          if (slice_us <= 0) {
+            rex::thread::Sleep(std::chrono::milliseconds(wait / 0x100));
+          } else {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(wait / 0x100);
+            do {
+              rex::thread::Sleep(std::chrono::microseconds(slice_us));
+              rex::thread::SyncMemory();
+            } while (!check() && std::chrono::steady_clock::now() < deadline);
+          }
+          diag_slept_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - sleep_start)
+                                        .count());
         }
         rex::thread::SyncMemory();
         ReturnFromWait();
