@@ -224,9 +224,6 @@ class CommandProcessor {
   uint32_t* ParseReserve(uint32_t dword_count);
   void ParseCommit(uint32_t dword_count) { parse_head_local_ += dword_count; }
   void ParsePublish();
-  // Command processor thread: publishes the parse tail and wakes a parse
-  // thread waiting for it.
-  void PublishParseTail(uint64_t tail);
   // Waits until the command processor thread has executed everything
   // committed.
   void ParseWaitForConsumer();

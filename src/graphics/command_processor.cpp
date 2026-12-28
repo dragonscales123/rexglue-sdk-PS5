@@ -2081,37 +2081,22 @@ bool CommandProcessor::ConsumeParsedCommands() {
         break;
     }
     tail += length;
-    ++executed;
-    // The parse thread may be waiting for a command (a synchronous packet) or
-    // for room. Publishing the tail and checking for a sleeping parse thread
-    // after every command (a full fence and a contended load) cost ~3-4% of
-    // this thread at Bowerstone square: do it every 32 commands and whenever
-    // the parsed commands run out. A sleeping parse thread has published all
-    // it waits for, so it is woken by the time this thread runs dry at the
-    // latest.
-    if (tail == parse_head_cached_) {
-      PublishParseTail(tail);
-      parse_head_cached_ = parse_head_.load(std::memory_order_acquire);
-    } else if (!(executed & 31)) {
-      PublishParseTail(tail);
-    } else {
-      parse_tail_.store(tail, std::memory_order_release);
+    // The parse thread may be waiting for this command (a synchronous packet)
+    // or for room.
+    parse_tail_.store(tail, std::memory_order_seq_cst);
+    if (parse_producer_sleeping_.load(std::memory_order_seq_cst) &&
+        tail >= parse_producer_wake_tail_.load(std::memory_order_relaxed)) {
+      std::lock_guard<std::mutex> lock(parse_mutex_);
+      parse_producer_cv_.notify_one();
     }
-    if (!(executed & 255) && !pending_fns_.empty()) {
-      PublishParseTail(tail);
+    if (tail == parse_head_cached_) {
+      parse_head_cached_ = parse_head_.load(std::memory_order_acquire);
+    }
+    if (!(++executed & 255) && !pending_fns_.empty()) {
       break;
     }
   }
   return true;
-}
-
-void CommandProcessor::PublishParseTail(uint64_t tail) {
-  parse_tail_.store(tail, std::memory_order_seq_cst);
-  if (parse_producer_sleeping_.load(std::memory_order_seq_cst) &&
-      tail >= parse_producer_wake_tail_.load(std::memory_order_relaxed)) {
-    std::lock_guard<std::mutex> lock(parse_mutex_);
-    parse_producer_cv_.notify_one();
-  }
 }
 
 uint32_t* CommandProcessor::ParseReserve(uint32_t dword_count) {
@@ -2187,11 +2172,8 @@ void CommandProcessor::ParseWaitForConsumer() {
   } wait_timer;
 #endif
   for (uint32_t i = 0; i < 4096; ++i) {
-    // At or past: the command processor publishes its tail in batches, so
-    // it can step over the target.
-    const uint64_t tail = parse_tail_.load(std::memory_order_acquire);
-    if (tail >= target) {
-      parse_tail_cached_ = tail;
+    if (parse_tail_.load(std::memory_order_acquire) == target) {
+      parse_tail_cached_ = target;
       return;
     }
     _mm_pause();
@@ -2199,7 +2181,7 @@ void CommandProcessor::ParseWaitForConsumer() {
   std::unique_lock<std::mutex> lock(parse_mutex_);
   parse_producer_wake_tail_.store(target, std::memory_order_relaxed);
   parse_producer_sleeping_.store(true, std::memory_order_seq_cst);
-  while (!parse_thread_exit_.load() && parse_tail_.load(std::memory_order_seq_cst) < target) {
+  while (!parse_thread_exit_.load() && parse_tail_.load(std::memory_order_seq_cst) != target) {
     parse_producer_cv_.wait_for(lock, std::chrono::milliseconds(5));
   }
   parse_producer_sleeping_.store(false, std::memory_order_relaxed);
