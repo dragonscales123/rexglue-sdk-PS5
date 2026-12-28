@@ -49,6 +49,9 @@ REXCVAR_DEFINE_INT32(gpu_wait_reg_mem_slice_us, 100, "GPU",
                      "WAIT_REG_MEM with a wait hint (vsync on): sleep in slices of this many "
                      "microseconds, re-checking the condition, instead of the whole hinted "
                      "millisecond at once. 0 = the whole hint at once.");
+REXCVAR_DEFINE_BOOL(gpu_diag_log, false, "GPU",
+                    "Log diagnostics for performance work: what WAIT_REG_MEMs wait on (each "
+                    "second) and the per-frame split of the command thread's time (every 5 s).");
 
 namespace {
 // Diagnostic for the WAIT_REG_MEM log: the address of the busiest long wait,
@@ -1299,7 +1302,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
               }
             }
             const uint32_t watched = g_diag_wait_addr.load(std::memory_order_relaxed);
-            if (watched) {
+            if (watched && REXCVAR_GET(gpu_diag_log)) {
               REXGPU_INFO("WAIT_REG_MEM   GPU writes to 0x{:08X}: MEM_WRITE {} COND_WRITE {} "
                           "EVENT_WRITE_SHD {} scratch {}",
                           watched, g_diag_wait_writes[0].exchange(0),
@@ -1311,7 +1314,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
             }
           }
           for (DiagWaitSite& site : diag_sites) {
-            if (site.count) {
+            if (site.count && REXCVAR_GET(gpu_diag_log)) {
               REXGPU_INFO("WAIT_REG_MEM   {} 0x{:08X} op {} ref 0x{:X} mask 0x{:X}: {} waits, "
                           "slept {:.1f} ms",
                           (site.info & 0x10) ? "mem" : "reg", site.addr, site.info & 7, site.ref,

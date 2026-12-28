@@ -214,6 +214,8 @@ REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
 #include "../fable2_skinning.h"
 #include "../fable2_terrain_tess.h"
 
+REXCVAR_DECLARE(bool, gpu_diag_log);
+
 namespace rex::graphics::vulkan {
 
 namespace {
@@ -2779,7 +2781,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
           d.guest_ns += std::min(guest_ns, frame_ns);
           d.encode_ns += std::min(encode_ns, frame_ns);
           ++buckets[frame_ns <= 17500000 ? 0 : frame_ns <= 25800000 ? 1 : frame_ns <= 34200000 ? 2 : 3];
-          if (swap_time - window_start >= std::chrono::seconds(5)) {
+          if (swap_time - window_start >= std::chrono::seconds(5) && REXCVAR_GET(gpu_diag_log)) {
             auto ms = [](const FrameDiag& f, uint64_t v) {
               return f.frames ? double(v) / double(f.frames) / 1e6 : 0.0;
             };
@@ -2795,6 +2797,11 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
                         buckets[0], buckets[1], buckets[2], buckets[3]);
             line("fast", fast);
             line("slow", slow);
+            fast = {};
+            slow = {};
+            std::memset(buckets, 0, sizeof(buckets));
+            window_start = swap_time;
+          } else if (swap_time - window_start >= std::chrono::seconds(5)) {
             fast = {};
             slow = {};
             std::memset(buckets, 0, sizeof(buckets));
