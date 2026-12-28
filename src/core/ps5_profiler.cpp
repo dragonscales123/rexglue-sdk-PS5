@@ -22,6 +22,7 @@
 #include <map>
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -623,22 +624,60 @@ Slot* FindLocked(pthread_t thread) {
 namespace {
 // PS5_PIN_THREADS (ps5-env.txt), e.g. "GPU Commands:6;GPU Encode:8;GPU Parse:10+11":
 // a thread whose name starts with a listed prefix is pinned to those logical
-// CPUs. The first call also reports which CPUs the process may use.
-void MaybePinCurrentThread(const char* name) {
-  static std::once_flag report_once;
-  std::call_once(report_once, []() {
-    cpuset_t set;
-    CPU_ZERO(&set);
-    if (pthread_getaffinity_np(pthread_self(), sizeof(set), &set) == 0) {
-      char list[256] = {};
-      size_t used = 0;
-      for (int cpu = 0; cpu < CPU_SETSIZE && cpu < 64; ++cpu) {
-        if (CPU_ISSET(cpu, &set) && used + 4 < sizeof(list)) {
-          used += size_t(snprintf(list + used, sizeof(list) - used, "%d ", cpu));
-        }
-      }
-      fprintf(stderr, "[ps5-pin] first registered thread may run on CPUs: %s\n", list);
+// CPUs. Results (and the CPUs the process may use) go to /app0/pin.txt.
+void PinLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void PinLog(const char* fmt, ...) {
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  static FILE* file = fopen("/app0/pin.txt", "w");
+  if (!file) return;
+  va_list args;
+  va_start(args, fmt);
+  vfprintf(file, fmt, args);
+  va_end(args);
+  fflush(file);
+}
+// The kernel's CPU set size is not necessarily the userland cpuset_t's (an
+// earlier attempt got ERANGE): try the sizes in turn, remember the first that
+// works.
+int g_cpuset_bytes = 0;
+int GetAffinity(pthread_t thread, uint64_t* mask) {
+  uint64_t buffer[16] = {};
+  const int sizes[] = {g_cpuset_bytes, 8, 16, 32, 64, 128};
+  int result = EINVAL;
+  for (int size : sizes) {
+    if (size <= 0) continue;
+    result = pthread_getaffinity_np(thread, size_t(size), reinterpret_cast<cpuset_t*>(buffer));
+    if (result == 0) {
+      g_cpuset_bytes = size;
+      *mask = buffer[0];
+      return 0;
     }
+  }
+  return result;
+}
+int SetAffinity(pthread_t thread, uint64_t mask) {
+  uint64_t buffer[16] = {};
+  buffer[0] = mask;
+  const int sizes[] = {g_cpuset_bytes, 8, 16, 32, 64, 128};
+  int result = EINVAL;
+  for (int size : sizes) {
+    if (size <= 0) continue;
+    result = pthread_setaffinity_np(thread, size_t(size), reinterpret_cast<cpuset_t*>(buffer));
+    if (result == 0) {
+      g_cpuset_bytes = size;
+      return 0;
+    }
+  }
+  return result;
+}
+void MaybePinThread(pthread_t thread, const char* name) {
+  static std::once_flag report_once;
+  std::call_once(report_once, [thread]() {
+    uint64_t mask = 0;
+    const int result = GetAffinity(thread, &mask);
+    PinLog("process CPUs (first registered thread): mask 0x%016llx (%s, set size %d bytes)\n",
+           (unsigned long long)mask, result == 0 ? "ok" : strerror(result), g_cpuset_bytes);
   });
   const char* spec = getenv("PS5_PIN_THREADS");
   if (!spec || !name || !*name) {
@@ -646,24 +685,25 @@ void MaybePinCurrentThread(const char* name) {
   }
   for (const char* entry = spec; entry && *entry;) {
     const char* end = strchr(entry, ';');
-    const char* colon = static_cast<const char*>(memchr(entry, ':', end ? size_t(end - entry) : strlen(entry)));
+    const char* colon = static_cast<const char*>(
+        memchr(entry, ':', end ? size_t(end - entry) : strlen(entry)));
     if (colon) {
       const size_t prefix_len = size_t(colon - entry);
       if (prefix_len && strncmp(name, entry, prefix_len) == 0) {
-        cpuset_t set;
-        CPU_ZERO(&set);
+        uint64_t mask = 0;
         const char* p = colon + 1;
         while (p && *p && p != end) {
           char* next = nullptr;
           long cpu = strtol(p, &next, 10);
           if (next == p) break;
-          if (cpu >= 0 && cpu < CPU_SETSIZE) CPU_SET(int(cpu), &set);
+          if (cpu >= 0 && cpu < 64) mask |= uint64_t(1) << cpu;
           p = (*next == '+') ? next + 1 : nullptr;
         }
-        const int result = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-        fprintf(stderr, "[ps5-pin] %s -> %.*s: %s\n", name,
-                int((end ? end : colon + strlen(colon)) - (colon + 1)), colon + 1,
-                result == 0 ? "ok" : strerror(result));
+        const int result = SetAffinity(thread, mask);
+        uint64_t now = 0;
+        GetAffinity(thread, &now);
+        PinLog("%s -> mask 0x%llx: %s (now 0x%llx)\n", name, (unsigned long long)mask,
+               result == 0 ? "ok" : strerror(result), (unsigned long long)now);
         return;
       }
     }
@@ -673,7 +713,7 @@ void MaybePinCurrentThread(const char* name) {
 }  // namespace
 
 void RegisterCurrentThread(const char* name) {
-  MaybePinCurrentThread(name);
+  MaybePinThread(pthread_self(), name);
   StartIfEnabled();
   if (!g_registry_ready.load(std::memory_order_acquire)) return;
   std::lock_guard<std::mutex> lock(g_lock);
@@ -708,6 +748,7 @@ void RegisterCurrentThread(const char* name) {
 }
 
 void SetThreadName(pthread_t thread, const char* name) {
+  MaybePinThread(thread, name);
   if (!g_registry_ready.load(std::memory_order_acquire) || !name) return;
   std::lock_guard<std::mutex> lock(g_lock);
   if (Slot* slot = FindLocked(thread)) {
