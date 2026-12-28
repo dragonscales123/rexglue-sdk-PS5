@@ -234,7 +234,11 @@ class CommandProcessor {
   std::condition_variable parse_consumer_cv_;
   std::condition_variable parse_producer_cv_;
   std::atomic<bool> parse_consumer_sleeping_{false};
-  std::atomic<bool> parse_producer_sleeping_{false};
+  // Read by the command processor thread after every parsed command: on a
+  // cache line of its own, not the one the mutex and condition variables
+  // (locked by both threads hundreds of times a second) live on - that cost
+  // ~4% of the command processor thread at Bowerstone square.
+  alignas(64) std::atomic<bool> parse_producer_sleeping_{false};
   // The tail the sleeping parse thread waits for (woken only once reached).
   std::atomic<uint64_t> parse_producer_wake_tail_{0};
   std::atomic<bool> parse_thread_exit_{false};

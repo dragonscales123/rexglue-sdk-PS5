@@ -957,7 +957,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
       if (start > kBufferSize || (kBufferSize - start) < length) {
         return false;
       }
-      deferred_requests_->push_back(DeferredRequest{start, length, request_source_});
+      deferred_requests_->push_back(DeferredRequest{start, length, prep_request_source_});
     }
     return true;
   }

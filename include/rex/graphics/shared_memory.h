@@ -36,10 +36,10 @@ class SharedMemory {
   class ScopedRequestSource {
    public:
     ScopedRequestSource(SharedMemory& shared_memory, RequestSource source)
-        : shared_memory_(shared_memory), previous_(shared_memory.request_source_) {
-      shared_memory.request_source_ = source;
+        : shared_memory_(shared_memory), previous_(shared_memory.prep_request_source_) {
+      shared_memory.prep_request_source_ = source;
     }
-    ~ScopedRequestSource() { shared_memory_.request_source_ = previous_; }
+    ~ScopedRequestSource() { shared_memory_.prep_request_source_ = previous_; }
 
    private:
     SharedMemory& shared_memory_;
@@ -153,6 +153,12 @@ class SharedMemory {
 
  protected:
   RequestSource request_source_ = RequestSource::kOther;
+  // Set by ScopedRequestSource on the preparation thread and captured into the
+  // deferred requests: its own cache line, because the encoding thread writes
+  // request_source_ (and holds the request lock) the whole time - sharing one
+  // cost the preparation thread ~3% at Bowerstone square.
+  alignas(64) RequestSource prep_request_source_ = RequestSource::kOther;
+  uint8_t prep_request_source_padding_[63] = {};
   SharedMemory(memory::Memory& memory);
   // Call in implementation-specific initialization.
   void InitializeCommon();
