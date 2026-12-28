@@ -106,6 +106,10 @@ if(PS5)
     # themselves (re:Blue through plume) don't ask, and don't build it.
     add_library(rexgpu-xenos STATIC ${REXGPU_XENOS_SOURCES})
     set_target_properties(rexgpu-xenos PROPERTIES EXCLUDE_FROM_ALL ON)
+    # Line tables only (no other debug info, same code): the sampling profiler's
+    # offsets then map to source lines in symbols/fable_2.elf, including code
+    # inlined into the big GPU functions.
+    target_compile_options(rexgpu-xenos PRIVATE -gline-tables-only)
     # The runtime renames its VMA rexsdk_* (cmake/rex_ps5_isolate_vma.cmake);
     # the Vulkan backend calls it, so its references take the same names.
     add_dependencies(rexgpu-xenos rexruntime)
